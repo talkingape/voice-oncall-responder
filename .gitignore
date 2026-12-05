@@ -1,0 +1,18 @@
+# Runtime data & SQLite artifacts
+.data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Local environment secrets
+.env
+.env.local
+
+# OS metadata
+.DS_Store
