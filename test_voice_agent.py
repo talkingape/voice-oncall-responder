@@ -21,11 +21,16 @@ PROTO_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROTO_DIR))
 
 from agent_core import (  # noqa: E402
+    DEFAULT_SECRETS_FILE,
     BriefingGenerator,
     TwilioCallAdapter,
+    TwilioRestClient,
+    analyze_mulaw_frame,
     compute_twilio_signature,
     issue_op_token,
+    parse_env_file,
     parse_voice_or_dtmf_intent,
+    synthesize_mulaw_tone,
     verify_op_token,
     verify_twilio_signature,
 )
@@ -99,8 +104,32 @@ class VoiceOncallAgentTests(unittest.TestCase):
                 err.close()
 
     def _get_json(self, path: str) -> tuple[int, dict]:
-        with urllib.request.urlopen(f"{self.base_url}{path}", timeout=5.0) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(f"{self.base_url}{path}", timeout=5.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            try:
+                return err.code, json.loads(err.read().decode("utf-8"))
+            finally:
+                err.close()
+
+    def _get_text(self, path: str) -> tuple[int, str, str]:
+        try:
+            with urllib.request.urlopen(f"{self.base_url}{path}", timeout=5.0) as resp:
+                return (
+                    resp.status,
+                    resp.headers.get("Content-Type", ""),
+                    resp.read().decode("utf-8"),
+                )
+        except urllib.error.HTTPError as err:
+            try:
+                return (
+                    err.code,
+                    err.headers.get("Content-Type", ""),
+                    err.read().decode("utf-8"),
+                )
+            finally:
+                err.close()
 
     def _post_twilio(
         self, full_url: str, params: dict[str, str], override_sig: str | None = None
@@ -656,6 +685,541 @@ class VoiceOncallAgentTests(unittest.TestCase):
         self.assertIn("unrecognized_reprompt", relay_outcomes)
         self.assertIn("remediated", relay_outcomes)
         self.assertIn("deduplicated_noop", relay_outcomes)
+
+    def test_08_real_token_signature_and_live_check_twilio(self) -> None:
+        if not DEFAULT_SECRETS_FILE.is_file():
+            self.skipTest("Local secrets file not present.")
+
+        secrets_map = parse_env_file(DEFAULT_SECRETS_FILE)
+        live_sid = secrets_map.get("TWILIO_ACCOUNT_SID", "").strip()
+        live_token = secrets_map.get("TWILIO_AUTH_TOKEN", "").strip()
+        live_to = secrets_map.get("ONCALL_TEST_TO_NUMBER", "").strip()
+        self.assertTrue(live_sid and live_token)
+
+        # Verify Twilio signature generation & enforcement using the real Auth Token
+        live_app = VoiceOncallApp(
+            db_path=self.db_path,
+            public_base_url="https://demo-check.trycloudflare.com",
+            twilio_account_sid=live_sid,
+            twilio_auth_token=live_token,
+            twilio_dry_run=True,
+        )
+        stream_ws = live_app.build_stream_ws_url()
+        valid_ws_sig = compute_twilio_signature(live_token, stream_ws, {})
+        ok, status = live_app._verify_twilio_request(
+            "/voice/stream",
+            {"X-Twilio-Signature": valid_ws_sig},
+            {},
+        )
+        self.assertTrue(ok)
+        self.assertEqual(status, "verified_hmac_sha1")
+
+        bad_ok, bad_status = live_app._verify_twilio_request(
+            "/voice/stream",
+            {"X-Twilio-Signature": "TAMPERED=="},
+            {},
+        )
+        self.assertFalse(bad_ok)
+        self.assertEqual(bad_status, "invalid_signature")
+
+        # Run read-only --check-twilio CLI against live Twilio REST API (strictly GET only)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-W",
+                "error::ResourceWarning",
+                str(PROTO_DIR / "server.py"),
+                "--check-twilio",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        self.assertIn("Account HTTP Status : 200", proc.stdout)
+        self.assertIn("active", proc.stdout)
+        self.assertIn("Trial", proc.stdout)
+        self.assertNotIn(live_token, proc.stdout)
+        self.assertNotIn(live_sid, proc.stdout)
+        if live_to:
+            self.assertNotIn(live_to, proc.stdout)
+            self.assertNotIn(live_to, proc.stderr)
+
+    def test_09_media_streams_websocket_end_to_end(self) -> None:
+        import base64
+
+        status, trigger = self._post_json(
+            "/alert/trigger",
+            {
+                "service": "sub2api-gateway-stream",
+                "severity": "P0",
+                "alert_type": "sub2api_upstream_5xx",
+                "metrics": {"http_5xx_rate": "41.2%", "tp99_ms": 4950},
+            },
+        )
+        self.assertEqual(status, 201)
+        inc_id = trigger["incident"]["id"]
+        call_sid = trigger["call"]["call_sid"]
+
+        # Fetch <Connect><Stream> TwiML via ?mode=stream
+        t_status, _, stream_xml = self._post_twilio(
+            trigger["stream_twiml_url"],
+            {"CallSid": call_sid, "CallStatus": "in-progress"},
+        )
+        self.assertEqual(t_status, 200)
+        root = ET.fromstring(stream_xml)
+        self.assertIsNotNone(root.find("./Say"))
+        stream_el = root.find("./Connect/Stream")
+        self.assertIsNotNone(stream_el)
+        self.assertTrue(stream_el.attrib["url"].endswith("/voice/stream"))
+        params = {
+            p.attrib["name"]: p.attrib["value"] for p in stream_el.findall("Parameter")
+        }
+        self.assertEqual(params["incident_id"], inc_id)
+        self.assertEqual(params["op_token"], trigger["op_token"])
+
+        # Bad signature on /voice/stream WebSocket must fail 403
+        with self.assertRaises(WebSocketHandshakeError) as ctx:
+            RelayWebSocketClient(
+                "127.0.0.1",
+                self.port,
+                path="/voice/stream",
+                extra_headers={"X-Twilio-Signature": "FORGED_STREAM_SIG=="},
+            )
+        self.assertEqual(ctx.exception.status_code, 403)
+
+        stream_ws_url = self.app.build_stream_ws_url()
+        stream_sig = compute_twilio_signature(self.auth_token, stream_ws_url, {})
+
+        silence_b64 = base64.b64encode(b"\xff" * 160).decode("ascii")
+        speech_b64 = base64.b64encode(
+            synthesize_mulaw_tone(440.0, duration_ms=40, amplitude=10000)
+        ).decode("ascii")
+
+        with RelayWebSocketClient(
+            "127.0.0.1",
+            self.port,
+            path="/voice/stream",
+            extra_headers={"X-Twilio-Signature": stream_sig},
+        ) as ws:
+            ws.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
+            ws.send_json(
+                {
+                    "event": "start",
+                    "sequenceNumber": "1",
+                    "start": {
+                        "streamSid": "MZ_STREAM_01",
+                        "callSid": call_sid,
+                        "customParameters": params,
+                    },
+                }
+            )
+            ready_frames = ws.recv_until_mark("stream_ready")
+            self.assertTrue(any(f.get("event") == "media" for f in ready_frames))
+            self.assertEqual(ready_frames[-1]["mark"]["name"], "stream_ready")
+
+            # Send silence followed by active 440Hz mu-law voice energy
+            ws.send_json(
+                {
+                    "event": "media",
+                    "streamSid": "MZ_STREAM_01",
+                    "media": {"payload": silence_b64},
+                }
+            )
+            ws.send_json(
+                {
+                    "event": "media",
+                    "streamSid": "MZ_STREAM_01",
+                    "media": {"payload": speech_b64},
+                }
+            )
+
+            # DTMF 1 -> executes idempotent self-healing + streams outbound chime + mark
+            ws.send_json(
+                {
+                    "event": "dtmf",
+                    "streamSid": "MZ_STREAM_01",
+                    "dtmf": {"digit": "1"},
+                }
+            )
+            rem_frames = ws.recv_until_mark(f"remediated:{inc_id}")
+            out_media = [f for f in rem_frames if f.get("event") == "media"]
+            self.assertGreaterEqual(len(out_media), 1)
+            self.assertGreater(
+                analyze_mulaw_frame(out_media[0]["media"]["payload"])["rms"], 500.0
+            )
+            self.assertEqual(rem_frames[-1]["mark"]["name"], f"remediated:{inc_id}")
+
+            # Duplicate DTMF 1 -> deduplicated_noop
+            ws.send_json(
+                {
+                    "event": "dtmf",
+                    "streamSid": "MZ_STREAM_01",
+                    "dtmf": {"digit": "1"},
+                }
+            )
+            dup_frames = ws.recv_until_mark(f"deduplicated_noop:{inc_id}")
+            self.assertEqual(
+                dup_frames[-1]["mark"]["name"], f"deduplicated_noop:{inc_id}"
+            )
+
+            ws.send_json(
+                {
+                    "event": "stop",
+                    "streamSid": "MZ_STREAM_01",
+                    "stop": {"callSid": call_sid},
+                }
+            )
+
+        self.assertEqual(self.executor.calls, [("shift_gateway_traffic", inc_id)])
+
+        # Inbound /voice/incoming?mode=stream creates/binds open incident & supports DTMF 2 escalate
+        bad_in_status, _, _ = self._post_twilio(
+            f"{self.base_url}/voice/incoming?mode=stream",
+            {"CallSid": "CA_IN_01"},
+            override_sig="BAD_SIG==",
+        )
+        self.assertEqual(bad_in_status, 403)
+
+        in_status, _, in_xml = self._post_twilio(
+            f"{self.base_url}/voice/incoming?mode=stream",
+            {"CallSid": "CA_IN_02"},
+        )
+        self.assertEqual(in_status, 200)
+        in_stream = ET.fromstring(in_xml).find("./Connect/Stream")
+        self.assertIsNotNone(in_stream)
+        in_params = {
+            p.attrib["name"]: p.attrib["value"] for p in in_stream.findall("Parameter")
+        }
+        inc2_id = in_params["incident_id"]
+
+        with RelayWebSocketClient(
+            "127.0.0.1",
+            self.port,
+            path="/voice/stream",
+            extra_headers={"X-Twilio-Signature": stream_sig},
+        ) as ws2:
+            ws2.send_json(
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ_STREAM_02",
+                        "callSid": "CA_IN_02",
+                        "customParameters": in_params,
+                    },
+                }
+            )
+            ws2.recv_until_mark("stream_ready")
+            ws2.send_json(
+                {
+                    "event": "dtmf",
+                    "streamSid": "MZ_STREAM_02",
+                    "dtmf": {"digit": "2"},
+                }
+            )
+            esc_frames = ws2.recv_until_mark(f"escalated:{inc2_id}")
+            self.assertEqual(esc_frames[-1]["mark"]["name"], f"escalated:{inc2_id}")
+            ws2.send_json(
+                {
+                    "event": "mark",
+                    "streamSid": "MZ_STREAM_02",
+                    "mark": {"name": f"escalated:{inc2_id}"},
+                }
+            )
+
+        self.assertEqual(len(self.executor.calls), 1)
+        _, state = self._get_json("/api/incidents")
+        stream_outcomes = [
+            row["outcome"]
+            for row in state["audit_logs"]
+            if row["endpoint"] == "/voice/stream"
+        ]
+        for expected in (
+            "rejected_signature",
+            "stream_started",
+            "vad_active",
+            "remediated",
+            "deduplicated_noop",
+            "stream_stopped",
+            "escalated",
+        ):
+            self.assertIn(expected, stream_outcomes)
+
+    def test_10_judge_console_and_trigger_call_guards(self) -> None:
+        status, ctype, html = self._get_text("/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", ctype)
+        self.assertIn("Voice AI On-Call Incident Responder", html)
+        self.assertIn("/api/trigger-call", html)
+
+        api_status, api_data = self._get_json("/api/incidents")
+        self.assertEqual(api_status, 200)
+        self.assertIn("dial_in_number", api_data)
+        self.assertIn("stream_ws_url", api_data)
+        self.assertFalse(api_data["passcode_configured"])
+
+        # Unconfigured DEMO_PASSCODE -> 403
+        st_no_pass, err_no_pass = self._post_json("/api/trigger-call", {"passcode": "x"})
+        self.assertEqual(st_no_pass, 403)
+        self.assertEqual(err_no_pass["error"], "demo_passcode_not_configured")
+
+        # Invalid passcode -> 403
+        self.app.demo_passcode = "judge-secret-2026"
+        st_bad_pass, err_bad_pass = self._post_json(
+            "/api/trigger-call", {"passcode": "wrong"}
+        )
+        self.assertEqual(st_bad_pass, 403)
+        self.assertEqual(err_bad_pass["error"], "invalid_passcode")
+
+        # Valid passcode with missing from_number / to_number -> 400 missing_twilio_config
+        st_missing, err_missing = self._post_json(
+            "/api/trigger-call", {"passcode": "judge-secret-2026"}
+        )
+        self.assertEqual(st_missing, 400)
+        self.assertEqual(err_missing["error"], "missing_twilio_config")
+        self.assertIn("TWILIO_FROM_NUMBER", err_missing["missing"])
+
+        captured: dict = {}
+
+        class MockTwilioCallsAPI(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                captured["path"] = self.path
+                captured["body"] = urllib.parse.parse_qs(
+                    self.rfile.read(length).decode("utf-8")
+                )
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps({"sid": "CA_JUDGE_01", "status": "queued"}).encode("utf-8")
+                )
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        mock_srv = HTTPServer(("127.0.0.1", 0), MockTwilioCallsAPI)
+        mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thread.start()
+        live_db = Path(self.tmp_dir.name) / "judge.db"
+        live_app = VoiceOncallApp(
+            db_path=live_db,
+            public_base_url="https://judge-demo.trycloudflare.com",
+            twilio_account_sid="AC_MOCK_123",
+            twilio_auth_token="mock_auth_secret",
+            twilio_from_number="+15550107777",
+            twilio_api_base_url=f"http://127.0.0.1:{mock_srv.server_address[1]}",
+            twilio_dry_run=False,
+            demo_passcode="judge-pass-2026",
+            default_voice_mode="stream",
+            call_cooldown_seconds=30.0,
+        )
+        live_httpd = create_http_server(live_app, host="127.0.0.1", port=0)
+        live_thread = threading.Thread(target=live_httpd.serve_forever, daemon=True)
+        live_thread.start()
+        live_base = f"http://127.0.0.1:{live_httpd.server_address[1]}"
+        try:
+            req = urllib.request.Request(
+                f"{live_base}/api/trigger-call",
+                data=json.dumps(
+                    {
+                        "passcode": "judge-pass-2026",
+                        "scenario": "k8s_node_oom_dstate",
+                        "mode": "stream",
+                        "to_number": "+15550109876",
+                    }
+                ).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                self.assertEqual(resp.status, 201)
+                res_body = json.loads(resp.read().decode("utf-8"))
+
+            self.assertEqual(res_body["call"]["call_sid"], "CA_JUDGE_01")
+            self.assertEqual(res_body["call"]["to_masked"], "+***-***-9876")
+            self.assertEqual(
+                captured["path"], "/2010-04-01/Accounts/AC_MOCK_123/Calls.json"
+            )
+            self.assertEqual(captured["body"]["To"], ["+15550109876"])
+            self.assertEqual(captured["body"]["From"], ["+15550107777"])
+            self.assertIn("mode=stream", captured["body"]["Url"][0])
+
+            # Ensure raw to_number never leaks into /api/incidents
+            with urllib.request.urlopen(
+                f"{live_base}/api/incidents", timeout=5.0
+            ) as state_resp:
+                raw_state_text = state_resp.read().decode("utf-8")
+            self.assertNotIn("+15550109876", raw_state_text)
+            self.assertIn("+***-***-9876", raw_state_text)
+
+            # Immediate retry must be blocked by 429 cooldown guard
+            req2 = urllib.request.Request(
+                f"{live_base}/api/trigger-call",
+                data=json.dumps(
+                    {
+                        "passcode": "judge-pass-2026",
+                        "to_number": "+15550109876",
+                    }
+                ).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req2, timeout=5.0):
+                    self.fail("Expected HTTP 429 rate limit")
+            except urllib.error.HTTPError as err:
+                try:
+                    self.assertEqual(err.code, 429)
+                    err_json = json.loads(err.read().decode("utf-8"))
+                    self.assertEqual(err_json["error"], "rate_limited")
+                    self.assertGreater(err_json["retry_after_seconds"], 0)
+                finally:
+                    err.close()
+        finally:
+            live_httpd.shutdown()
+            live_httpd.server_close()
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
+    def test_11_cli_provision_and_configure_webhook_mocked(self) -> None:
+        state = {"mode": "21404", "owned": False, "voice_url": "", "voice_method": ""}
+
+        class MockTwilioAdminAPI(BaseHTTPRequestHandler):
+            def _send(self, code: int, payload: dict) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if "/IncomingPhoneNumbers.json" in self.path:
+                    nums = (
+                        [
+                            {
+                                "sid": "PN_MOCK_01",
+                                "phone_number": "+15550104444",
+                                "voice_url": state["voice_url"],
+                                "voice_method": state["voice_method"],
+                            }
+                        ]
+                        if state["owned"]
+                        else []
+                    )
+                    self._send(200, {"incoming_phone_numbers": nums})
+                    return
+                if "/AvailablePhoneNumbers/US/Local.json" in self.path:
+                    self._send(
+                        200,
+                        {
+                            "available_phone_numbers": [
+                                {
+                                    "phone_number": "+15550104444",
+                                    "capabilities": {"voice": True, "SMS": True},
+                                }
+                            ]
+                        },
+                    )
+                    return
+                self._send(404, {"message": "not_found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                form = {
+                    k: v
+                    for k, v in urllib.parse.parse_qsl(
+                        self.rfile.read(length).decode("utf-8"),
+                        keep_blank_values=True,
+                    )
+                }
+                if self.path.endswith("/IncomingPhoneNumbers.json"):
+                    if state["mode"] == "21404":
+                        self._send(
+                            400,
+                            {
+                                "code": 21404,
+                                "message": "Trial account requires verified caller ID",
+                            },
+                        )
+                        return
+                    state["owned"] = True
+                    self._send(
+                        201,
+                        {
+                            "sid": "PN_MOCK_01",
+                            "phone_number": form.get("PhoneNumber", "+15550104444"),
+                        },
+                    )
+                    return
+                if self.path.endswith("/IncomingPhoneNumbers/PN_MOCK_01.json"):
+                    state["voice_url"] = form.get("VoiceUrl", "")
+                    state["voice_method"] = form.get("VoiceMethod", "")
+                    self._send(
+                        200,
+                        {
+                            "sid": "PN_MOCK_01",
+                            "voice_url": state["voice_url"],
+                            "voice_method": state["voice_method"],
+                        },
+                    )
+                    return
+                self._send(404, {"message": "not_found"})
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), MockTwilioAdminAPI)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        env_file = Path(self.tmp_dir.name) / "twilio_env.txt"
+        env_file.write_text(
+            "TWILIO_ACCOUNT_SID=AC_MOCK_123\n"
+            "TWILIO_AUTH_TOKEN=tok_keep\n"
+            "TWILIO_FROM_NUMBER=\n",
+            encoding="utf-8",
+        )
+        env_file.chmod(0o600)
+        try:
+            client = TwilioRestClient(
+                account_sid="AC_MOCK_123",
+                auth_token="tok_keep",
+                api_base_url=f"http://127.0.0.1:{srv.server_address[1]}",
+            )
+            blocked = client.provision_number(secrets_path=env_file)
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["twilio_code"], 21404)
+            self.assertIn("21404", blocked["hint"])
+
+            state["mode"] = "ok"
+            ok_res = client.provision_number(secrets_path=env_file)
+            self.assertTrue(ok_res["ok"])
+            self.assertEqual(ok_res["action"], "provisioned_new")
+            self.assertEqual(ok_res["phone_number"], "+15550104444")
+            self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
+            parsed = parse_env_file(env_file)
+            self.assertEqual(parsed["TWILIO_AUTH_TOKEN"], "tok_keep")
+            self.assertEqual(parsed["TWILIO_FROM_NUMBER"], "+15550104444")
+
+            wh_res = client.configure_webhook(
+                from_number="+15550104444",
+                https_base_url="https://demo-tunnel.trycloudflare.com",
+            )
+            self.assertTrue(wh_res["ok"])
+            self.assertEqual(
+                wh_res["voice_url"],
+                "https://demo-tunnel.trycloudflare.com/voice/incoming",
+            )
+            self.assertEqual(wh_res["voice_method"], "POST")
+            self.assertEqual(
+                state["voice_url"],
+                "https://demo-tunnel.trycloudflare.com/voice/incoming",
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

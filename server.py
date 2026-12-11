@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""HTTP Webhook, TwiML & Native Twilio ConversationRelay WebSocket Server.
+"""HTTP Webhook, TwiML, ConversationRelay & Media Streams WebSocket & Console Server.
 
 Zero third-party dependencies: standard Python 3 library only.
 Supports:
-  - POST /alert/trigger
-  - POST /voice/twiml        (default ConversationRelay XML, or ?mode=gather)
-  - GET  /voice/relay        (RFC 6455 WebSocket for Twilio ConversationRelay)
-  - POST /voice/action       (<Gather> callback fallback)
-  - GET  /health
-  - GET  /incidents
-  - `python3 server.py --demo` (full end-to-end local simulation & audit replay)
+  - GET  /                    (Judge & Live Demo SRE Ops Incident Console)
+  - GET  /api/incidents       (Masked incidents, audit logs & console metadata)
+  - POST /api/trigger-call    (Passcode & cooldown-guarded live Twilio call trigger)
+  - POST /alert/trigger       (Ingest P0 alert JSON, dry-run or live call)
+  - POST /voice/incoming      (Inbound Twilio dial-in webhook -> active incident TwiML)
+  - POST /voice/twiml         (ConversationRelay, Media Streams, or Gather XML)
+  - GET  /voice/relay         (RFC 6455 WebSocket for Twilio ConversationRelay)
+  - GET  /voice/stream        (RFC 6455 WebSocket for Twilio Media Streams)
+  - POST /voice/action        (<Gather> callback fallback)
+  - GET  /health              (Read-only status & WebSocket endpoints)
+  - `python3 server.py --demo`
+  - `python3 server.py --check-twilio`
+  - `python3 server.py --provision-number`
+  - `python3 server.py --configure-webhook <https_base_url>`
 """
 
 from __future__ import annotations
@@ -17,10 +24,12 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import struct
@@ -37,23 +46,41 @@ import xml.etree.ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from agent_core import (  # noqa: E402
+    DEFAULT_LOCAL_ENV_FILE,
+    DEFAULT_SECRETS_FILE,
     DEFAULT_TWILIO_API_BASE_URL,
     DEFAULT_TWILIO_FROM_NUMBER,
     BriefingGenerator,
     IncidentStore,
     SafeRunbookExecutor,
     TwilioCallAdapter,
+    TwilioRestClient,
+    analyze_mulaw_frame,
+    auto_load_env,
     compute_twilio_signature,
+    format_public_dial_in,
+    mask_phone_number,
+    synthesize_mulaw_chime,
+    validate_alert_payload,
     verify_op_token,
     verify_twilio_signature,
 )
 
 VOICE_NAME = "Polly.Joanna"
+VALID_VOICE_MODES = ("relay", "stream", "gather")
 SPEECH_HINTS = (
     "approve,approved,confirm,failover,escalate,replay,确认,切流,执行,升级,复播"
 )
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_WS_PAYLOAD_BYTES = 1024 * 1024
+DEFAULT_INBOUND_ALERT: dict[str, Any] = {
+    "service": "sub2api-gateway-prod",
+    "severity": "P0",
+    "alert_type": "sub2api_upstream_5xx",
+    "summary": "Upstream relay 5xx rate spiked above 35% SLO threshold.",
+    "oncall_phone": "inbound_caller",
+    "metrics": {"http_5xx_rate": "38.4%", "tp99_ms": 4820, "healthy_backends": 1},
+}
 
 
 def build_conversation_relay_twiml(
@@ -80,6 +107,25 @@ def build_conversation_relay_twiml(
     )
     ET.SubElement(relay, "Parameter", {"name": "incident_id", "value": incident_id})
     ET.SubElement(relay, "Parameter", {"name": "op_token", "value": op_token})
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(
+        response, encoding="unicode"
+    )
+
+
+def build_media_stream_twiml(
+    ws_url: str,
+    spoken_prompt: str,
+    incident_id: str,
+    op_token: str,
+) -> str:
+    """Build compliant Twilio <Response><Say>...</Say><Connect><Stream> XML."""
+    response = ET.Element("Response")
+    say = ET.SubElement(response, "Say", {"voice": VOICE_NAME})
+    say.text = spoken_prompt
+    connect = ET.SubElement(response, "Connect")
+    stream = ET.SubElement(connect, "Stream", {"url": ws_url})
+    ET.SubElement(stream, "Parameter", {"name": "incident_id", "value": incident_id})
+    ET.SubElement(stream, "Parameter", {"name": "op_token", "value": op_token})
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(
         response, encoding="unicode"
     )
@@ -394,6 +440,22 @@ class RelayWebSocketClient:
                 break
         return frames
 
+    def recv_until_mark(
+        self, mark_prefix: str | None = None, max_frames: int = 32
+    ) -> list[dict[str, Any]]:
+        """Read Media Streams JSON frames until a matching 'mark' event or EOF."""
+        frames: list[dict[str, Any]] = []
+        for _ in range(max_frames):
+            msg = self.recv_json()
+            if msg is None:
+                break
+            frames.append(msg)
+            if msg.get("event") == "mark":
+                mark_name = str((msg.get("mark") or {}).get("name") or "")
+                if mark_prefix is None or mark_name.startswith(mark_prefix):
+                    break
+        return frames
+
     def close(self) -> None:
         for stream in (self.wfile, self.rfile):
             try:
@@ -424,17 +486,28 @@ class VoiceOncallApp:
         openrouter_base_url: str = "",
         runbook_executor: SafeRunbookExecutor | None = None,
         default_voice_mode: str = "relay",
+        demo_passcode: str = "",
+        default_to_number: str = "",
+        call_cooldown_seconds: float = 30.0,
     ) -> None:
         self.public_base_url = public_base_url.rstrip("/")
+        self.twilio_account_sid = twilio_account_sid.strip()
         self.twilio_auth_token = twilio_auth_token.strip()
+        self.configured_from_number = (twilio_from_number or "").strip()
+        self.twilio_api_base_url = twilio_api_base_url.rstrip("/")
         self.token_secret = (
             token_secret or os.environ.get("ONCALL_TOKEN_SECRET") or secrets.token_hex(24)
         )
+        normalized_mode = default_voice_mode.strip().lower()
         self.default_voice_mode = (
-            default_voice_mode.strip().lower()
-            if default_voice_mode.strip().lower() in ("relay", "gather")
-            else "relay"
+            normalized_mode if normalized_mode in VALID_VOICE_MODES else "relay"
         )
+        self.demo_passcode = demo_passcode.strip()
+        self.default_to_number = default_to_number.strip()
+        self.call_cooldown_seconds = max(0.0, float(call_cooldown_seconds))
+        self._trigger_lock = threading.Lock()
+        self._last_trigger_call_monotonic: float | None = None
+
         self.store = IncidentStore(db_path=db_path, token_secret=self.token_secret)
         self.briefing = BriefingGenerator(
             openrouter_api_key=openrouter_api_key,
@@ -442,10 +515,10 @@ class VoiceOncallApp:
             openrouter_base_url=openrouter_base_url or None,
         )
         self.call_adapter = TwilioCallAdapter(
-            account_sid=twilio_account_sid,
+            account_sid=self.twilio_account_sid,
             auth_token=self.twilio_auth_token,
-            from_number=twilio_from_number,
-            api_base_url=twilio_api_base_url,
+            from_number=self.configured_from_number or DEFAULT_TWILIO_FROM_NUMBER,
+            api_base_url=self.twilio_api_base_url,
             dry_run=twilio_dry_run,
         )
         self.executor = runbook_executor or SafeRunbookExecutor()
@@ -463,10 +536,20 @@ class VoiceOncallApp:
         qs = urllib.parse.urlencode(params)
         return f"{self.public_base_url}/voice/twiml?{qs}"
 
-    def build_relay_ws_url(self) -> str:
+    def _ws_scheme_and_netloc(self) -> tuple[str, str]:
         parsed = urllib.parse.urlsplit(self.public_base_url)
-        ws_scheme = "ws" if parsed.scheme == "http" and "127.0.0.1" in parsed.netloc else "wss"
-        return f"{ws_scheme}://{parsed.netloc}/voice/relay"
+        is_local_http = parsed.scheme == "http" and (
+            "127.0.0.1" in parsed.netloc or "localhost" in parsed.netloc
+        )
+        return ("ws" if is_local_http else "wss"), parsed.netloc
+
+    def build_relay_ws_url(self) -> str:
+        ws_scheme, netloc = self._ws_scheme_and_netloc()
+        return f"{ws_scheme}://{netloc}/voice/relay"
+
+    def build_stream_ws_url(self) -> str:
+        ws_scheme, netloc = self._ws_scheme_and_netloc()
+        return f"{ws_scheme}://{netloc}/voice/stream"
 
     def build_spoken_brief(self, incident: dict[str, Any]) -> str:
         diag = incident["diagnosis"]
@@ -522,6 +605,11 @@ class VoiceOncallApp:
         path = parsed.path
         query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
 
+        if method == "GET" and path == "/":
+            return 200, "text/html; charset=utf-8", render_judge_console_html().encode(
+                "utf-8"
+            )
+
         if method == "GET" and path == "/health":
             state = self.store.list_state()
             payload = {
@@ -529,6 +617,8 @@ class VoiceOncallApp:
                 "service": "twilio-voice-oncall-agent",
                 "voice_mode": self.default_voice_mode,
                 "conversation_relay_ws": self.build_relay_ws_url(),
+                "media_stream_ws": self.build_stream_ws_url(),
+                "dial_in_number": format_public_dial_in(self.configured_from_number),
                 "twilio_dry_run": self.call_adapter.dry_run,
                 "signature_enforced": bool(self.twilio_auth_token),
                 "counts": state["counts"],
@@ -541,8 +631,17 @@ class VoiceOncallApp:
                 state, ensure_ascii=False, indent=2
             ).encode("utf-8")
 
+        if method == "GET" and path == "/api/incidents":
+            return self._handle_api_incidents()
+
+        if method == "POST" and path == "/api/trigger-call":
+            return self._handle_api_trigger_call(headers, raw_body)
+
         if method == "POST" and path == "/alert/trigger":
             return self._handle_alert_trigger(raw_body)
+
+        if method == "POST" and path == "/voice/incoming":
+            return self._handle_voice_incoming(raw_path, query, headers, raw_body)
 
         if method == "POST" and path == "/voice/twiml":
             return self._handle_voice_twiml(raw_path, query, headers, raw_body)
@@ -552,6 +651,236 @@ class VoiceOncallApp:
 
         err = {"error": "not_found", "path": path}
         return 404, "application/json; charset=utf-8", json.dumps(err).encode("utf-8")
+
+    def _masked_incidents_state(self) -> dict[str, Any]:
+        state = self.store.list_state()
+        masked_incidents: list[dict[str, Any]] = []
+        for inc in state["incidents"]:
+            copy_inc = dict(inc)
+            phone = str(copy_inc.get("oncall_phone") or "")
+            if phone != "inbound_caller":
+                copy_inc["oncall_phone"] = mask_phone_number(phone)
+            if isinstance(copy_inc.get("alert_payload"), dict):
+                ap = dict(copy_inc["alert_payload"])
+                ap_phone = str(ap.get("oncall_phone") or "")
+                if ap_phone and ap_phone != "inbound_caller":
+                    ap["oncall_phone"] = mask_phone_number(ap_phone)
+                copy_inc["alert_payload"] = ap
+            masked_incidents.append(copy_inc)
+        state["incidents"] = masked_incidents
+        return state
+
+    def _handle_api_incidents(self) -> tuple[int, str, bytes]:
+        state = self._masked_incidents_state()
+        dial_in_configured = bool(
+            self.configured_from_number
+            and self.configured_from_number != DEFAULT_TWILIO_FROM_NUMBER
+        )
+        payload = {
+            **state,
+            "active_incident": state["incidents"][0] if state["incidents"] else None,
+            "voice_mode": self.default_voice_mode,
+            "dial_in_number": format_public_dial_in(self.configured_from_number),
+            "dial_in_configured": dial_in_configured,
+            "relay_ws_url": self.build_relay_ws_url(),
+            "stream_ws_url": self.build_stream_ws_url(),
+            "signature_enforced": bool(self.twilio_auth_token),
+            "passcode_configured": bool(self.demo_passcode),
+            "cooldown_seconds": self.call_cooldown_seconds,
+        }
+        return 200, "application/json; charset=utf-8", json.dumps(
+            payload, ensure_ascii=False, indent=2
+        ).encode("utf-8")
+
+    def _handle_api_trigger_call(
+        self, headers: dict[str, str], raw_body: bytes
+    ) -> tuple[int, str, bytes]:
+        try:
+            body = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object.")
+        except Exception as exc:
+            return 400, "application/json; charset=utf-8", json.dumps(
+                {"error": "invalid_json", "detail": str(exc)}
+            ).encode("utf-8")
+
+        if not self.demo_passcode:
+            return 403, "application/json; charset=utf-8", json.dumps(
+                {
+                    "error": "demo_passcode_not_configured",
+                    "detail": "Set DEMO_PASSCODE environment variable to enable judge call triggers.",
+                }
+            ).encode("utf-8")
+
+        supplied_passcode = str(
+            body.get("passcode")
+            or headers.get("X-Demo-Passcode")
+            or headers.get("x-demo-passcode")
+            or ""
+        )
+        if not hmac.compare_digest(supplied_passcode, self.demo_passcode):
+            return 403, "application/json; charset=utf-8", json.dumps(
+                {"error": "invalid_passcode", "detail": "Invalid demo passcode."}
+            ).encode("utf-8")
+
+        missing: list[str] = []
+        if not self.twilio_account_sid:
+            missing.append("TWILIO_ACCOUNT_SID")
+        if not self.twilio_auth_token:
+            missing.append("TWILIO_AUTH_TOKEN")
+        if (
+            not self.configured_from_number
+            or self.configured_from_number == DEFAULT_TWILIO_FROM_NUMBER
+        ):
+            missing.append("TWILIO_FROM_NUMBER")
+
+        to_number = str(body.get("to_number") or self.default_to_number or "").strip()
+        if not to_number:
+            missing.append("to_number (or ONCALL_TEST_TO_NUMBER)")
+        elif not re.fullmatch(r"\+[1-9]\d{6,14}", to_number):
+            missing.append("valid E.164 to_number")
+
+        parsed_pub = urllib.parse.urlsplit(self.public_base_url)
+        if self.twilio_api_base_url == DEFAULT_TWILIO_API_BASE_URL and (
+            parsed_pub.scheme != "https"
+            or "127.0.0.1" in parsed_pub.netloc
+            or "localhost" in parsed_pub.netloc
+        ):
+            missing.append(
+                "PUBLIC_BASE_URL (https:// tunnel required for live Twilio callbacks)"
+            )
+
+        if missing:
+            return 400, "application/json; charset=utf-8", json.dumps(
+                {
+                    "error": "missing_twilio_config",
+                    "missing": missing,
+                    "detail": "Live call prerequisites are incomplete.",
+                }
+            ).encode("utf-8")
+
+        scenario = str(
+            body.get("scenario") or body.get("alert_type") or "sub2api_upstream_5xx"
+        ).strip()
+        service_map = {
+            "sub2api_upstream_5xx": "sub2api-gateway-prod",
+            "k8s_node_oom_dstate": "k8s-worker-hz-04",
+            "disk_full": "etcd-node-02",
+        }
+        metrics_map = {
+            "sub2api_upstream_5xx": {"http_5xx_rate": "38.4%", "tp99_ms": 4820},
+            "k8s_node_oom_dstate": {"d_state_procs": 7, "oom_kills_5m": 4},
+            "disk_full": {"disk_used": "98%", "inode_used": "94%"},
+        }
+        try:
+            alert = validate_alert_payload(
+                {
+                    "service": body.get("service")
+                    or service_map.get(scenario, "sub2api-gateway-prod"),
+                    "severity": body.get("severity") or "P0",
+                    "alert_type": scenario,
+                    "summary": body.get("summary") or "",
+                    "oncall_phone": mask_phone_number(to_number),
+                    "metrics": body.get("metrics") or metrics_map.get(scenario, {}),
+                }
+            )
+        except ValueError as exc:
+            return 400, "application/json; charset=utf-8", json.dumps(
+                {"error": "invalid_alert_payload", "detail": str(exc)}
+            ).encode("utf-8")
+
+        requested_mode = str(
+            body.get("mode") or self.default_voice_mode
+        ).strip().lower()
+        mode = requested_mode if requested_mode in VALID_VOICE_MODES else self.default_voice_mode
+
+        with self._trigger_lock:
+            now_mono = time.monotonic()
+            if (
+                self._last_trigger_call_monotonic is not None
+                and self.call_cooldown_seconds > 0
+            ):
+                elapsed = now_mono - self._last_trigger_call_monotonic
+                if elapsed < self.call_cooldown_seconds:
+                    retry_after = round(self.call_cooldown_seconds - elapsed, 1)
+                    return 429, "application/json; charset=utf-8", json.dumps(
+                        {
+                            "error": "rate_limited",
+                            "retry_after_seconds": retry_after,
+                            "detail": f"Cooldown active; retry in {retry_after}s.",
+                        }
+                    ).encode("utf-8")
+            self._last_trigger_call_monotonic = now_mono
+
+        diagnosis = self.briefing.generate(alert)
+        incident, op_token = self.store.create_incident(alert, diagnosis)
+        twiml_url = self.build_twiml_url(incident["id"], op_token, mode=mode)
+        live_adapter = TwilioCallAdapter(
+            account_sid=self.twilio_account_sid,
+            auth_token=self.twilio_auth_token,
+            from_number=self.configured_from_number,
+            api_base_url=self.twilio_api_base_url,
+            dry_run=False,
+        )
+        try:
+            call_result = live_adapter.place_call(to_number, twiml_url)
+        except Exception as exc:
+            masked_err = str(exc).replace(to_number, mask_phone_number(to_number))
+            self.store.append_audit_log(
+                incident_id=incident["id"],
+                call_sid="",
+                endpoint="/api/trigger-call",
+                input_mode="judge_console",
+                raw_input=mode,
+                matched_intent="initiate_live_call",
+                signature_status="passcode_verified",
+                outcome="call_dispatch_failed",
+                detail={"error": masked_err[:300]},
+            )
+            return 502, "application/json; charset=utf-8", json.dumps(
+                {
+                    "error": "twilio_call_failed",
+                    "detail": masked_err,
+                    "incident": incident,
+                }
+            ).encode("utf-8")
+
+        safe_call_result = {
+            "mode": call_result["mode"],
+            "call_sid": call_result["call_sid"],
+            "status": call_result["status"],
+            "endpoint": call_result["endpoint"],
+            "twiml_url": twiml_url,
+            "to_masked": mask_phone_number(to_number),
+            "from_masked": format_public_dial_in(self.configured_from_number),
+        }
+        updated_incident = self.store.record_call_dispatch(
+            incident["id"], safe_call_result
+        )
+        self.store.append_audit_log(
+            incident_id=incident["id"],
+            call_sid=safe_call_result["call_sid"],
+            endpoint="/api/trigger-call",
+            input_mode="judge_console",
+            raw_input=mode,
+            matched_intent="initiate_live_call",
+            signature_status="passcode_verified",
+            outcome=f"call_{safe_call_result['mode']}",
+            detail={
+                "voice_mode": mode,
+                "to_masked": safe_call_result["to_masked"],
+                "twiml_url": twiml_url,
+            },
+        )
+        return 201, "application/json; charset=utf-8", json.dumps(
+            {
+                "incident": updated_incident,
+                "call": safe_call_result,
+                "voice_mode": mode,
+                "twiml_url": twiml_url,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
 
     def _handle_alert_trigger(self, raw_body: bytes) -> tuple[int, str, bytes]:
         from agent_core import validate_alert_payload
@@ -566,7 +895,12 @@ class VoiceOncallApp:
         diagnosis = self.briefing.generate(alert)
         incident, op_token = self.store.create_incident(alert, diagnosis)
         twiml_url = self.build_twiml_url(incident["id"], op_token)
-        gather_twiml_url = self.build_twiml_url(incident["id"], op_token, mode="gather")
+        stream_twiml_url = self.build_twiml_url(
+            incident["id"], op_token, mode="stream"
+        )
+        gather_twiml_url = self.build_twiml_url(
+            incident["id"], op_token, mode="gather"
+        )
         call_result = self.call_adapter.place_call(alert["oncall_phone"], twiml_url)
         updated_incident = self.store.record_call_dispatch(incident["id"], call_result)
 
@@ -584,6 +918,7 @@ class VoiceOncallApp:
                 "action_code": diagnosis["action_code"],
                 "twiml_url": twiml_url,
                 "relay_ws_url": self.build_relay_ws_url(),
+                "stream_ws_url": self.build_stream_ws_url(),
             },
         )
 
@@ -592,13 +927,98 @@ class VoiceOncallApp:
             "call": call_result,
             "op_token": op_token,
             "twiml_url": twiml_url,
+            "stream_twiml_url": stream_twiml_url,
             "gather_twiml_url": gather_twiml_url,
             "relay_ws_url": self.build_relay_ws_url(),
+            "stream_ws_url": self.build_stream_ws_url(),
             "action_url": self.build_action_url(incident["id"], op_token),
         }
         return 201, "application/json; charset=utf-8", json.dumps(
             resp, ensure_ascii=False
         ).encode("utf-8")
+
+    def _render_twiml_for_incident(
+        self,
+        incident: dict[str, Any],
+        op_token: str,
+        mode: str,
+    ) -> tuple[str, str, dict[str, Any]]:
+        spoken_prompt = self.build_spoken_brief(incident)
+        if mode == "gather":
+            action_url = self.build_action_url(incident["id"], op_token)
+            xml = build_gather_twiml(action_url=action_url, spoken_prompt=spoken_prompt)
+            return xml, "served_gather_twiml", {"mode": "gather", "action_url": action_url}
+        if mode == "stream":
+            ws_url = self.build_stream_ws_url()
+            xml = build_media_stream_twiml(
+                ws_url=ws_url,
+                spoken_prompt=spoken_prompt,
+                incident_id=incident["id"],
+                op_token=op_token,
+            )
+            return xml, "served_stream_twiml", {"mode": "stream", "ws_url": ws_url}
+        ws_url = self.build_relay_ws_url()
+        xml = build_conversation_relay_twiml(
+            ws_url=ws_url,
+            welcome_greeting=spoken_prompt,
+            incident_id=incident["id"],
+            op_token=op_token,
+        )
+        return xml, "served_relay_twiml", {"mode": "relay", "ws_url": ws_url}
+
+    def _handle_voice_incoming(
+        self,
+        raw_path: str,
+        query: dict[str, str],
+        headers: dict[str, str],
+        raw_body: bytes,
+    ) -> tuple[int, str, bytes]:
+        post_params = self._parse_form_body(raw_body)
+        call_sid = post_params.get("CallSid", "")
+        mode = (
+            query.get("mode") or post_params.get("mode") or self.default_voice_mode
+        ).strip().lower()
+        if mode not in VALID_VOICE_MODES:
+            mode = self.default_voice_mode
+
+        sig_ok, sig_status = self._verify_twilio_request(raw_path, headers, post_params)
+        if not sig_ok:
+            self.store.append_audit_log(
+                incident_id="unknown",
+                call_sid=call_sid,
+                endpoint="/voice/incoming",
+                input_mode="webhook",
+                raw_input=mode,
+                matched_intent="inbound_dial_in",
+                signature_status=sig_status,
+                outcome="rejected_signature",
+                detail={"path": raw_path},
+            )
+            return 403, "application/json; charset=utf-8", json.dumps(
+                {"error": "invalid_twilio_signature"}
+            ).encode("utf-8")
+
+        incident, op_token, created_new = self.store.prepare_inbound_incident(
+            call_sid=call_sid,
+            default_alert=validate_alert_payload(DEFAULT_INBOUND_ALERT),
+            briefing=self.briefing,
+        )
+        xml, outcome, detail = self._render_twiml_for_incident(
+            incident, op_token, mode
+        )
+        detail["created_new_incident"] = created_new
+        self.store.append_audit_log(
+            incident_id=incident["id"],
+            call_sid=call_sid or incident["call_sid"],
+            endpoint="/voice/incoming",
+            input_mode="webhook",
+            raw_input=mode,
+            matched_intent="inbound_dial_in",
+            signature_status=sig_status,
+            outcome=outcome,
+            detail=detail,
+        )
+        return 200, "text/xml; charset=utf-8", xml.encode("utf-8")
 
     def _parse_form_body(self, raw_body: bytes) -> dict[str, str]:
         decoded = raw_body.decode("utf-8", errors="replace")
@@ -671,22 +1091,9 @@ class VoiceOncallApp:
             )
             return 200, "text/xml; charset=utf-8", xml.encode("utf-8")
 
-        spoken_prompt = self.build_spoken_brief(incident)
-        if mode == "gather":
-            action_url = self.build_action_url(incident_id, op_token)
-            xml = build_gather_twiml(action_url=action_url, spoken_prompt=spoken_prompt)
-            outcome = "served_gather_twiml"
-            detail = {"mode": "gather", "action_url": action_url}
-        else:
-            ws_url = self.build_relay_ws_url()
-            xml = build_conversation_relay_twiml(
-                ws_url=ws_url,
-                welcome_greeting=spoken_prompt,
-                incident_id=incident_id,
-                op_token=op_token,
-            )
-            outcome = "served_relay_twiml"
-            detail = {"mode": "relay", "ws_url": ws_url}
+        xml, outcome, detail = self._render_twiml_for_incident(
+            incident, op_token, mode
+        )
 
         self.store.append_audit_log(
             incident_id=incident_id,
@@ -986,6 +1393,629 @@ class VoiceOncallApp:
             ws_send_frame(wfile, opcode=0x8, payload=struct.pack("!H", 1000))
             break
 
+    def _send_stream_chime_and_mark(
+        self,
+        wfile: Any,
+        stream_sid: str,
+        chime_kind: str,
+        mark_name: str,
+    ) -> None:
+        for b64_payload in synthesize_mulaw_chime(kind=chime_kind):
+            ws_send_json(
+                wfile,
+                {
+                    "event": "media",
+                    "streamSid": stream_sid,
+                    "media": {"payload": b64_payload},
+                },
+            )
+        ws_send_json(
+            wfile,
+            {
+                "event": "mark",
+                "streamSid": stream_sid,
+                "mark": {"name": mark_name},
+            },
+        )
+
+    def handle_stream_websocket(
+        self, rfile: Any, wfile: Any, sig_status: str
+    ) -> None:
+        """Serve native Twilio Media Streams WebSocket JSON protocol on /voice/stream."""
+        bound_incident_id = ""
+        current_op_token = ""
+        call_sid = ""
+        stream_sid = ""
+        media_packets = 0
+        media_bytes = 0
+        vad_speech_frames = 0
+        max_rms = 0.0
+        received_marks: list[str] = []
+
+        while True:
+            try:
+                opcode, raw_data = ws_recv_message(
+                    rfile, wfile_for_pong=wfile, require_masked=True
+                )
+            except (EOFError, TimeoutError, socket.timeout):
+                break
+            except ValueError:
+                ws_send_frame(wfile, opcode=0x8, payload=struct.pack("!H", 1002))
+                break
+
+            if opcode == 0x8:
+                ws_send_frame(wfile, opcode=0x8, payload=struct.pack("!H", 1000))
+                break
+            if opcode != 0x1:
+                continue
+
+            try:
+                msg = json.loads(raw_data.decode("utf-8"))
+            except json.JSONDecodeError:
+                continue
+
+            event = str(msg.get("event") or "").strip().lower()
+            if event == "connected":
+                continue
+
+            if event == "start":
+                start_obj = msg.get("start") or {}
+                if not isinstance(start_obj, dict):
+                    start_obj = {}
+                stream_sid = str(
+                    start_obj.get("streamSid") or msg.get("streamSid") or ""
+                )
+                call_sid = str(start_obj.get("callSid") or "")
+                custom = start_obj.get("customParameters") or {}
+                if not isinstance(custom, dict):
+                    custom = {}
+                bound_incident_id = str(custom.get("incident_id") or "")
+                current_op_token = str(custom.get("op_token") or "")
+
+                incident = self.store.get_incident(
+                    bound_incident_id, include_secrets=True
+                )
+                if incident is None:
+                    self.store.append_audit_log(
+                        incident_id=bound_incident_id or "unknown",
+                        call_sid=call_sid,
+                        endpoint="/voice/stream",
+                        input_mode="ws_stream_start",
+                        raw_input=stream_sid,
+                        matched_intent="bind_stream",
+                        signature_status=sig_status,
+                        outcome="incident_not_found",
+                        detail={},
+                    )
+                    ws_send_json(
+                        wfile,
+                        {
+                            "event": "mark",
+                            "streamSid": stream_sid,
+                            "mark": {"name": "error:incident_not_found"},
+                        },
+                    )
+                    ws_send_frame(wfile, opcode=0x8, payload=struct.pack("!H", 1008))
+                    break
+
+                valid, reason = verify_op_token(
+                    secret=self.token_secret,
+                    incident_id=bound_incident_id,
+                    expected_nonce=incident["op_token_nonce"],
+                    expected_expires_at=incident["op_token_expires_at"],
+                    token=current_op_token,
+                )
+                if not valid:
+                    self.store.append_audit_log(
+                        incident_id=bound_incident_id,
+                        call_sid=call_sid or incident["call_sid"],
+                        endpoint="/voice/stream",
+                        input_mode="ws_stream_start",
+                        raw_input=stream_sid,
+                        matched_intent="bind_stream",
+                        signature_status=sig_status,
+                        outcome="rejected_op_token",
+                        detail={"reason": reason},
+                    )
+                    ws_send_json(
+                        wfile,
+                        {
+                            "event": "mark",
+                            "streamSid": stream_sid,
+                            "mark": {"name": f"error:{reason}"},
+                        },
+                    )
+                    ws_send_frame(wfile, opcode=0x8, payload=struct.pack("!H", 1008))
+                    break
+
+                if incident["op_token_used_at"] is not None:
+                    self.store.append_audit_log(
+                        incident_id=bound_incident_id,
+                        call_sid=call_sid or incident["call_sid"],
+                        endpoint="/voice/stream",
+                        input_mode="ws_stream_start",
+                        raw_input=stream_sid,
+                        matched_intent="bind_stream",
+                        signature_status=sig_status,
+                        outcome="deduplicated_noop",
+                        detail={"prior_status": incident["status"]},
+                    )
+                    self._send_stream_chime_and_mark(
+                        wfile,
+                        stream_sid=stream_sid,
+                        chime_kind="ready",
+                        mark_name=f"deduplicated_noop:{bound_incident_id}",
+                    )
+                    ws_send_frame(wfile, opcode=0x8, payload=struct.pack("!H", 1000))
+                    break
+
+                self.store.append_audit_log(
+                    incident_id=bound_incident_id,
+                    call_sid=call_sid or incident["call_sid"],
+                    endpoint="/voice/stream",
+                    input_mode="ws_stream_start",
+                    raw_input=stream_sid,
+                    matched_intent="bind_stream",
+                    signature_status=sig_status,
+                    outcome="stream_started",
+                    detail={"stream_sid": stream_sid},
+                )
+                self._send_stream_chime_and_mark(
+                    wfile,
+                    stream_sid=stream_sid,
+                    chime_kind="ready",
+                    mark_name="stream_ready",
+                )
+                continue
+
+            if event == "media":
+                media_obj = msg.get("media") or {}
+                payload_b64 = (
+                    str(media_obj.get("payload") or "")
+                    if isinstance(media_obj, dict)
+                    else ""
+                )
+                stats = analyze_mulaw_frame(payload_b64)
+                media_packets += 1
+                media_bytes += stats["byte_length"]
+                if stats["rms"] > max_rms:
+                    max_rms = float(stats["rms"])
+                if stats["is_speech"]:
+                    vad_speech_frames += 1
+                    if vad_speech_frames == 1 and bound_incident_id:
+                        self.store.append_audit_log(
+                            incident_id=bound_incident_id,
+                            call_sid=call_sid,
+                            endpoint="/voice/stream",
+                            input_mode="mulaw_vad",
+                            raw_input=f"rms={stats['rms']}",
+                            matched_intent="voice_activity_detected",
+                            signature_status=sig_status,
+                            outcome="vad_active",
+                            detail={
+                                "stream_sid": stream_sid,
+                                "rms": stats["rms"],
+                                "peak": stats["peak"],
+                            },
+                        )
+                continue
+
+            if event == "dtmf":
+                if not bound_incident_id:
+                    ws_send_frame(wfile, opcode=0x8, payload=struct.pack("!H", 1008))
+                    break
+                dtmf_obj = msg.get("dtmf")
+                digit = (
+                    str(dtmf_obj.get("digit") or "")
+                    if isinstance(dtmf_obj, dict)
+                    else str(msg.get("digit") or "")
+                )
+                resolution = self.store.process_voice_action(
+                    incident_id=bound_incident_id,
+                    op_token=current_op_token,
+                    call_sid=call_sid,
+                    digits=digit,
+                    speech_result="",
+                    signature_status=sig_status,
+                    executor=self.executor,
+                    endpoint="/voice/stream",
+                )
+                if resolution.status_code == 403:
+                    ws_send_json(
+                        wfile,
+                        {
+                            "event": "mark",
+                            "streamSid": stream_sid,
+                            "mark": {"name": f"rejected_op_token:{bound_incident_id}"},
+                        },
+                    )
+                    ws_send_frame(wfile, opcode=0x8, payload=struct.pack("!H", 1008))
+                    break
+
+                if resolution.next_op_token:
+                    current_op_token = resolution.next_op_token
+
+                chime_kind = "replay"
+                if resolution.outcome in ("remediated", "deduplicated_noop"):
+                    chime_kind = "confirm"
+                elif resolution.outcome == "escalated":
+                    chime_kind = "escalate"
+
+                self._send_stream_chime_and_mark(
+                    wfile,
+                    stream_sid=stream_sid,
+                    chime_kind=chime_kind,
+                    mark_name=f"{resolution.outcome}:{bound_incident_id}",
+                )
+                continue
+
+            if event == "mark":
+                mark_obj = msg.get("mark") or {}
+                mark_name = (
+                    str(mark_obj.get("name") or "")
+                    if isinstance(mark_obj, dict)
+                    else ""
+                )
+                if mark_name:
+                    received_marks.append(mark_name)
+                if mark_name.startswith(
+                    ("remediated:", "escalated:", "deduplicated_noop:")
+                ):
+                    ws_send_frame(wfile, opcode=0x8, payload=struct.pack("!H", 1000))
+                    break
+                continue
+
+            if event == "stop":
+                self.store.append_audit_log(
+                    incident_id=bound_incident_id or "unknown",
+                    call_sid=call_sid,
+                    endpoint="/voice/stream",
+                    input_mode="ws_stream_stop",
+                    raw_input=stream_sid,
+                    matched_intent="end_stream",
+                    signature_status=sig_status,
+                    outcome="stream_stopped",
+                    detail={
+                        "stream_sid": stream_sid,
+                        "media_packets": media_packets,
+                        "media_bytes": media_bytes,
+                        "vad_speech_frames": vad_speech_frames,
+                        "max_rms": round(max_rms, 1),
+                        "marks_acked": received_marks,
+                    },
+                )
+                ws_send_frame(wfile, opcode=0x8, payload=struct.pack("!H", 1000))
+                break
+
+
+def render_judge_console_html() -> str:
+    """Render the zero-dependency single-page SRE Ops Incident & Judge Console."""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Voice AI On-Call Incident Responder — Ops Console</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131a2e;
+      --border: #25304d;
+      --text: #e6ecf8;
+      --muted: #93a1be;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 16px 40px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: flex-start; gap: 12px; margin-bottom: 20px;
+      border-bottom: 1px solid var(--border); padding-bottom: 14px;
+    }
+    h1 { margin: 0; font-size: 1.35rem; letter-spacing: -0.01em; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; }
+    .badge {
+      background: #18223d; border: 1px solid var(--border); border-radius: 999px;
+      padding: 4px 10px; font-size: 0.78rem; font-family: var(--mono);
+    }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px; margin-bottom: 16px;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px; font-size: 1rem; color: var(--accent);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .kv { display: grid; grid-template-columns: 128px 1fr; gap: 6px 10px; font-size: 0.88rem; }
+    .k { color: var(--muted); }
+    .v { font-family: var(--mono); word-break: break-word; }
+    .pill {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 0.75rem; font-weight: 600; font-family: var(--mono);
+    }
+    .pill-remediated { background: rgba(52,211,153,0.16); color: var(--ok); }
+    .pill-escalated { background: rgba(251,191,36,0.16); color: var(--warn); }
+    .pill-alert { background: rgba(248,113,113,0.18); color: var(--danger); }
+    label { display: block; font-size: 0.82rem; color: var(--muted); margin: 10px 0 4px; }
+    input, select {
+      width: 100%; padding: 8px 10px; border-radius: 6px;
+      border: 1px solid var(--border); background: #0d1426; color: var(--text);
+      font-size: 0.9rem;
+    }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+    button {
+      cursor: pointer; border: 0; border-radius: 6px; padding: 9px 14px;
+      font-weight: 600; font-size: 0.88rem;
+    }
+    .btn-primary { background: var(--accent); color: #04121f; }
+    .btn-secondary { background: #233052; color: var(--text); }
+    .status-msg {
+      margin-top: 10px; padding: 8px 10px; border-radius: 6px;
+      font-size: 0.82rem; font-family: var(--mono); background: #0d1426;
+      border: 1px solid var(--border); min-height: 36px; white-space: pre-wrap;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    th, td {
+      text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    td.mono { font-family: var(--mono); }
+    .table-wrap { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Voice AI On-Call Incident Responder</h1>
+        <div class="sub">Twilio Media Streams &amp; ConversationRelay · HMAC-SHA1 Verified · Idempotent SQLite Self-Healing</div>
+      </div>
+      <div class="badges">
+        <span class="badge" id="badge-mode">mode: --</span>
+        <span class="badge" id="badge-dialin">dial-in: --</span>
+        <span class="badge" id="badge-sig">sig: --</span>
+        <span class="badge" id="badge-counts">incidents: 0</span>
+      </div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>
+          <span>Active P0 Incident &amp; Root Cause</span>
+          <span class="pill pill-alert" id="active-status">IDLE</span>
+        </h2>
+        <div class="kv">
+          <div class="k">Incident ID</div><div class="v" id="inc-id">—</div>
+          <div class="k">Service</div><div class="v" id="inc-service">—</div>
+          <div class="k">Root Cause</div><div class="v" id="inc-cause">No active incident yet. Trigger a dry-run simulation or live call.</div>
+          <div class="k">Blast Radius</div><div class="v" id="inc-radius">—</div>
+          <div class="k">Metrics</div><div class="v" id="inc-metrics">—</div>
+          <div class="k">Safe Runbook</div><div class="v" id="inc-action">—</div>
+          <div class="k">Remediation</div><div class="v" id="inc-remediation">—</div>
+        </div>
+        <div class="row">
+          <button class="btn-secondary" id="btn-sim">Simulate P0 Alert (Dry-Run)</button>
+          <button class="btn-secondary" id="btn-refresh">Refresh Now</button>
+        </div>
+        <div class="status-msg" id="sim-status">Ready. Polling /api/incidents every 2.5s.</div>
+      </section>
+
+      <section class="card">
+        <h2>
+          <span>Live Judge / Demo Outbound Call</span>
+          <span class="badge" id="badge-ws">ws: --</span>
+        </h2>
+        <form id="trigger-form">
+          <label for="f-scenario">P0 Incident Scenario</label>
+          <select id="f-scenario">
+            <option value="sub2api_upstream_5xx">sub2api_upstream_5xx (API Gateway 5xx Surge)</option>
+            <option value="k8s_node_oom_dstate">k8s_node_oom_dstate (Kubernetes OOM / D-State)</option>
+            <option value="disk_full">disk_full (Node Disk &amp; WAL Saturation)</option>
+          </select>
+
+          <label for="f-mode">Twilio Voice Streaming Mode</label>
+          <select id="f-mode">
+            <option value="stream">Media Streams (/voice/stream · Free Trial Ready)</option>
+            <option value="relay">ConversationRelay (/voice/relay · Upgraded Account)</option>
+            <option value="gather">TwiML Gather (/voice/action · Fallback)</option>
+          </select>
+
+          <label for="f-to">Destination E.164 Phone (blank uses server default)</label>
+          <input id="f-to" type="text" placeholder="+15550109999" autocomplete="off" />
+
+          <label for="f-passcode">Demo Passcode (DEMO_PASSCODE)</label>
+          <input id="f-passcode" type="password" placeholder="Enter DEMO_PASSCODE" required autocomplete="off" />
+
+          <div class="row">
+            <button class="btn-primary" type="submit">Trigger Live Twilio Call</button>
+          </div>
+        </form>
+        <div class="status-msg" id="call-status">Passcode and cooldown protection enforced on POST /api/trigger-call.</div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>
+        <span>SQLite Remediation &amp; Voice Audit Trail</span>
+        <span class="badge" id="badge-runbooks">runbooks: 0</span>
+      </h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th>Incident</th>
+              <th>Endpoint</th>
+              <th>Input</th>
+              <th>Intent</th>
+              <th>Signature</th>
+              <th>Outcome</th>
+            </tr>
+          </thead>
+          <tbody id="audit-body">
+            <tr><td colspan="7" class="mono">Waiting for telemetry...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    function setText(id, val) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = val;
+    }
+
+    function statusPillClass(status) {
+      if (status === "remediated") return "pill pill-remediated";
+      if (status === "escalated") return "pill pill-escalated";
+      return "pill pill-alert";
+    }
+
+    async function refreshState() {
+      try {
+        const res = await fetch("/api/incidents", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        setText("badge-mode", "mode: " + (data.voice_mode || "relay"));
+        setText("badge-dialin", "dial-in: " + (data.dial_in_number || "unprovisioned"));
+        setText("badge-sig", "sig: " + (data.signature_enforced ? "HMAC-SHA1" : "open"));
+        const c = data.counts || {};
+        setText("badge-counts", "incidents: " + (c.incidents || 0));
+        setText("badge-runbooks", "runbooks: " + (c.runbook_executions || 0));
+        setText("badge-ws", (data.voice_mode === "stream" ? data.stream_ws_url : data.relay_ws_url) || "ws");
+
+        const inc = data.active_incident;
+        const pill = document.getElementById("active-status");
+        if (inc) {
+          pill.className = statusPillClass(inc.status);
+          pill.textContent = (inc.status || "OPEN").toUpperCase();
+          setText("inc-id", inc.id + " (" + (inc.call_mode || "-") + ")");
+          setText("inc-service", inc.severity + " · " + inc.service);
+          const diag = inc.diagnosis || {};
+          setText("inc-cause", diag.root_cause || "—");
+          setText("inc-radius", diag.blast_radius || "—");
+          setText("inc-metrics", diag.metrics_summary || "—");
+          setText("inc-action", (diag.action_code || "—") + ": " + (diag.recommended_action || ""));
+          setText("inc-remediation", inc.remediation ? JSON.stringify(inc.remediation) : "Pending voice confirmation (DTMF 1 / Speech)");
+        } else {
+          pill.className = "pill pill-alert";
+          pill.textContent = "IDLE";
+        }
+
+        const tbody = document.getElementById("audit-body");
+        const logs = (data.audit_logs || []).slice().reverse().slice(0, 20);
+        tbody.textContent = "";
+        if (!logs.length) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 7;
+          td.className = "mono";
+          td.textContent = "No audit events recorded yet.";
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+        for (const row of logs) {
+          const tr = document.createElement("tr");
+          const vals = [
+            row.created_at || "",
+            row.incident_id || "",
+            row.endpoint || "",
+            row.input_mode + (row.raw_input ? " (" + row.raw_input + ")" : ""),
+            row.matched_intent || "",
+            row.signature_status || "",
+            row.outcome || "",
+          ];
+          for (const val of vals) {
+            const td = document.createElement("td");
+            td.className = "mono";
+            td.textContent = String(val);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+      } catch (err) {
+        setText("sim-status", "Refresh failed: " + err);
+      }
+    }
+
+    document.getElementById("btn-refresh").addEventListener("click", refreshState);
+    document.getElementById("btn-sim").addEventListener("click", async () => {
+      const scenario = document.getElementById("f-scenario").value;
+      const serviceMap = {
+        sub2api_upstream_5xx: "sub2api-gateway-prod",
+        k8s_node_oom_dstate: "k8s-worker-hz-04",
+        disk_full: "etcd-node-02",
+      };
+      setText("sim-status", "Triggering dry-run P0 alert...");
+      try {
+        const res = await fetch("/alert/trigger", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            service: serviceMap[scenario] || "sub2api-gateway-prod",
+            severity: "P0",
+            alert_type: scenario,
+            metrics: { http_5xx_rate: "38.4%", tp99_ms: 4820 },
+          }),
+        });
+        const data = await res.json();
+        setText("sim-status", "HTTP " + res.status + ": incident=" + (data.incident ? data.incident.id : "err"));
+        await refreshState();
+      } catch (err) {
+        setText("sim-status", "Simulation error: " + err);
+      }
+    });
+
+    document.getElementById("trigger-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      setText("call-status", "Dispatching authenticated call request...");
+      const payload = {
+        scenario: document.getElementById("f-scenario").value,
+        mode: document.getElementById("f-mode").value,
+        passcode: document.getElementById("f-passcode").value,
+      };
+      const toVal = document.getElementById("f-to").value.trim();
+      if (toVal) payload.to_number = toVal;
+      try {
+        const res = await fetch("/api/trigger-call", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        setText("call-status", "HTTP " + res.status + " -> " + JSON.stringify(data));
+        await refreshState();
+      } catch (err) {
+        setText("call-status", "Request failed: " + err);
+      }
+    });
+
+    refreshState();
+    setInterval(refreshState, 2500);
+  </script>
+</body>
+</html>
+"""
+
 
 def create_http_server(
     app: VoiceOncallApp, host: str = "127.0.0.1", port: int = 8088
@@ -997,15 +2027,15 @@ def create_http_server(
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlsplit(self.path)
-            if parsed.path == "/voice/relay":
-                self._handle_websocket_upgrade()
+            if parsed.path in ("/voice/relay", "/voice/stream"):
+                self._handle_websocket_upgrade(parsed.path)
                 return
             self._dispatch("GET")
 
         def do_POST(self) -> None:  # noqa: N802
             self._dispatch("POST")
 
-        def _handle_websocket_upgrade(self) -> None:
+        def _handle_websocket_upgrade(self, endpoint_path: str) -> None:
             headers = {k: v for k, v in self.headers.items()}
             upgrade = (headers.get("Upgrade") or headers.get("upgrade") or "").lower()
             sec_key = headers.get("Sec-WebSocket-Key") or headers.get(
@@ -1027,10 +2057,12 @@ def create_http_server(
                 app.store.append_audit_log(
                     incident_id="unknown",
                     call_sid="",
-                    endpoint="/voice/relay",
+                    endpoint=endpoint_path,
                     input_mode="ws_handshake",
                     raw_input="",
-                    matched_intent="connect_relay",
+                    matched_intent="connect_stream"
+                    if endpoint_path == "/voice/stream"
+                    else "connect_relay",
                     signature_status=sig_status,
                     outcome="rejected_signature",
                     detail={"path": self.path},
@@ -1052,7 +2084,14 @@ def create_http_server(
             self.wfile.flush()
             self.close_connection = True
             self.connection.settimeout(10.0)
-            app.handle_relay_websocket(self.rfile, self.wfile, sig_status=sig_status)
+            if endpoint_path == "/voice/stream":
+                app.handle_stream_websocket(
+                    self.rfile, self.wfile, sig_status=sig_status
+                )
+            else:
+                app.handle_relay_websocket(
+                    self.rfile, self.wfile, sig_status=sig_status
+                )
 
         def _dispatch(self, method: str) -> None:
             length = int(self.headers.get("Content-Length") or "0")
@@ -1289,6 +2328,9 @@ def run_demo() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Voice AI On-Call Incident Responder Server")
     parser.add_argument("--demo", action="store_true", help="Run full local simulated on-call demo and exit.")
+    parser.add_argument("--check-twilio", action="store_true", help="Run read-only Twilio REST readiness check and exit.")
+    parser.add_argument("--provision-number", action="store_true", help="Reuse or provision 1 US voice+SMS Twilio number and save to secrets file.")
+    parser.add_argument("--configure-webhook", metavar="HTTPS_BASE_URL", help="Set VoiceUrl=<HTTPS_BASE_URL>/voice/incoming on TWILIO_FROM_NUMBER.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1).")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8088")), help="Bind port (default 8088).")
     parser.add_argument(
@@ -1301,6 +2343,46 @@ def main() -> int:
     if args.demo:
         return run_demo()
 
+    auto_load_env(secrets_path=DEFAULT_SECRETS_FILE, local_env_path=DEFAULT_LOCAL_ENV_FILE)
+
+    account_sid = os.environ.get("TWILIO_ACCOUNT_SID", "")
+    auth_token = os.environ.get("TWILIO_AUTH_TOKEN", "")
+    from_number = os.environ.get("TWILIO_FROM_NUMBER", "")
+    api_base_url = os.environ.get("TWILIO_API_BASE_URL", DEFAULT_TWILIO_API_BASE_URL)
+    test_to_number = os.environ.get("ONCALL_TEST_TO_NUMBER", "")
+
+    if args.check_twilio or args.provision_number or args.configure_webhook:
+        client = TwilioRestClient(
+            account_sid=account_sid,
+            auth_token=auth_token,
+            api_base_url=api_base_url,
+        )
+        if args.check_twilio:
+            report = client.check_readiness(
+                configured_from_number=from_number,
+                has_test_to_number=bool(test_to_number.strip()),
+            )
+            print(client.format_readiness_report(report))
+            return 0 if report["ok"] else 1
+
+        if args.provision_number:
+            res = client.provision_number(
+                configured_from_number=from_number,
+                secrets_path=DEFAULT_SECRETS_FILE,
+            )
+            safe_out = {k: v for k, v in res.items() if k != "phone_number"}
+            print(json.dumps(safe_out, indent=2))
+            if res.get("ok"):
+                return 0
+            return 2 if res.get("twilio_code") == 21404 else 1
+
+        res = client.configure_webhook(
+            from_number=from_number,
+            https_base_url=args.configure_webhook,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
     public_base = os.environ.get("PUBLIC_BASE_URL") or f"http://{args.host}:{args.port}"
     dry_run_env = os.environ.get("TWILIO_DRY_RUN", "1").strip().lower()
     dry_run = dry_run_env not in ("0", "false", "no")
@@ -1308,20 +2390,24 @@ def main() -> int:
     app = VoiceOncallApp(
         db_path=args.db,
         public_base_url=public_base,
-        twilio_account_sid=os.environ.get("TWILIO_ACCOUNT_SID", ""),
-        twilio_auth_token=os.environ.get("TWILIO_AUTH_TOKEN", ""),
-        twilio_from_number=os.environ.get("TWILIO_FROM_NUMBER", DEFAULT_TWILIO_FROM_NUMBER),
-        twilio_api_base_url=os.environ.get("TWILIO_API_BASE_URL", DEFAULT_TWILIO_API_BASE_URL),
+        twilio_account_sid=account_sid,
+        twilio_auth_token=auth_token,
+        twilio_from_number=from_number,
+        twilio_api_base_url=api_base_url,
         twilio_dry_run=dry_run,
         openrouter_api_key=os.environ.get("OPENROUTER_API_KEY", ""),
         openrouter_model=os.environ.get("OPENROUTER_MODEL", ""),
         openrouter_base_url=os.environ.get("OPENROUTER_BASE_URL", ""),
         default_voice_mode=os.environ.get("TWILIO_VOICE_MODE", "relay"),
+        demo_passcode=os.environ.get("DEMO_PASSCODE", ""),
+        default_to_number=test_to_number,
     )
     server = create_http_server(app, host=args.host, port=args.port)
     print(
         f"Voice AI On-Call Server listening on http://{args.host}:{args.port} "
-        f"(mode={app.default_voice_mode}, ws={app.build_relay_ws_url()}, dry_run={app.call_adapter.dry_run})"
+        f"(mode={app.default_voice_mode}, dial_in={format_public_dial_in(app.configured_from_number)}, "
+        f"relay_ws={app.build_relay_ws_url()}, stream_ws={app.build_stream_ws_url()}, "
+        f"dry_run={app.call_adapter.dry_run})"
     )
     try:
         server.serve_forever()

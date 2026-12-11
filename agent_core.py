@@ -11,11 +11,13 @@ hooks, and SQLite persistence.
 from __future__ import annotations
 
 import base64
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -34,6 +36,10 @@ DEFAULT_TWILIO_API_BASE_URL = "https://api.twilio.com"
 DEFAULT_TWILIO_FROM_NUMBER = "+15550100001"
 DEFAULT_ONCALL_PHONE = "+15550109999"
 DEFAULT_TOKEN_TTL_SECONDS = 900
+DEFAULT_SECRETS_FILE = (
+    Path(__file__).resolve().parent.parent / ".secrets" / "twilio_env.txt"
+)
+DEFAULT_LOCAL_ENV_FILE = Path(__file__).resolve().parent / ".env"
 
 DETERMINISTIC_TEMPLATES: dict[str, dict[str, str]] = {
     "sub2api_upstream_5xx": {
@@ -138,6 +144,221 @@ REPLAY_KEYWORDS = (
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def parse_env_file(path: str | Path) -> dict[str, str]:
+    """Parse KEY=VALUE pairs from a dotenv-style file without logging secrets."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        return {}
+    parsed: dict[str, str] = {}
+    for raw_line in file_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and (
+            (value[0] == '"' and value[-1] == '"')
+            or (value[0] == "'" and value[-1] == "'")
+        ):
+            value = value[1:-1]
+        parsed[key] = value
+    return parsed
+
+
+def auto_load_env(
+    secrets_path: Path | None = None,
+    local_env_path: Path | None = None,
+    environ: MutableMapping[str, str] | None = None,
+) -> list[str]:
+    """Load secrets and .env variables only when not already present in environ."""
+    target_env = os.environ if environ is None else environ
+    s_path = DEFAULT_SECRETS_FILE if secrets_path is None else Path(secrets_path)
+    l_path = DEFAULT_LOCAL_ENV_FILE if local_env_path is None else Path(local_env_path)
+    preexisting = set(target_env.keys())
+    loaded_keys: list[str] = []
+
+    for candidate in (s_path, l_path):
+        for key, value in parse_env_file(candidate).items():
+            if key in preexisting:
+                continue
+            if key not in target_env or (not target_env[key] and value):
+                target_env[key] = value
+                if key not in loaded_keys:
+                    loaded_keys.append(key)
+    return loaded_keys
+
+
+def upsert_env_file_key(
+    path: str | Path, key: str, value: str, mode: int = 0o600
+) -> None:
+    """Update or append KEY=VALUE in a file while preserving comments and 0600 mode."""
+    file_path = Path(path)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = file_path.read_text(encoding="utf-8").splitlines() if file_path.exists() else []
+    updated_lines: list[str] = []
+    replaced = False
+    key_pattern = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}\s*=")
+
+    for line in lines:
+        if not replaced and key_pattern.match(line):
+            updated_lines.append(f"{key}={value}")
+            replaced = True
+        else:
+            updated_lines.append(line)
+
+    if not replaced:
+        updated_lines.append(f"{key}={value}")
+
+    file_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    os.chmod(file_path, mode)
+
+
+def redact_sid(sid: str) -> str:
+    """Redact Twilio SIDs so full 34-char identifiers never reach logs or UI."""
+    clean = (sid or "").strip()
+    if not clean:
+        return "(unset)"
+    if len(clean) <= 10:
+        return f"{clean[:2]}***"
+    return f"{clean[:6]}...{clean[-4:]}"
+
+
+def mask_phone_number(phone: str) -> str:
+    """Mask phone numbers without leaking country code prefixes."""
+    clean = (phone or "").strip()
+    if not clean:
+        return "(unset)"
+    digits = "".join(ch for ch in clean if ch.isdigit())
+    if len(digits) >= 4:
+        return f"+***-***-{digits[-4:]}"
+    return "+***"
+
+
+def format_public_dial_in(from_number: str) -> str:
+    """Format public Twilio caller/dial-in number safely for console & status output."""
+    clean = (from_number or "").strip()
+    if not clean or clean == DEFAULT_TWILIO_FROM_NUMBER:
+        return "Unprovisioned (Trial — use Web Trigger or run --provision-number)"
+    if re.fullmatch(r"\+1\d{10}", clean):
+        return f"+1 ({clean[2:5]}) ***-{clean[8:]}"
+    return mask_phone_number(clean)
+
+
+def mulaw_byte_to_pcm16(u_byte: int) -> int:
+    """Decode one ITU-T G.711 mu-law byte into signed 16-bit linear PCM."""
+    u = (~u_byte) & 0xFF
+    sign = u & 0x80
+    exponent = (u >> 4) & 0x07
+    mantissa = u & 0x0F
+    sample = (((mantissa << 3) + 0x84) << exponent) - 0x84
+    return -sample if sign else sample
+
+
+_MULAW_DECODE_TABLE: tuple[int, ...] = tuple(
+    mulaw_byte_to_pcm16(i) for i in range(256)
+)
+
+
+def pcm16_to_mulaw_byte(pcm: int) -> int:
+    """Encode one signed 16-bit PCM sample into an ITU-T G.711 mu-law byte."""
+    bias = 0x84
+    clip = 32635
+    sign = 0x80 if pcm < 0 else 0x00
+    mag = min(abs(pcm), clip) + bias
+    exponent = min(7, max(0, mag.bit_length() - 8))
+    mantissa = (mag >> (exponent + 3)) & 0x0F
+    return (~(sign | (exponent << 4) | mantissa)) & 0xFF
+
+
+def analyze_mulaw_frame(
+    payload_b64: str, speech_rms_threshold: float = 500.0
+) -> dict[str, Any]:
+    """Decode base64 8kHz mu-law payload and compute RMS energy for VAD."""
+    try:
+        raw_bytes = base64.b64decode(payload_b64 or "", validate=False)
+    except Exception:
+        raw_bytes = b""
+    if not raw_bytes:
+        return {"byte_length": 0, "rms": 0.0, "peak": 0, "is_speech": False}
+
+    sq_sum = 0
+    peak = 0
+    for byte in raw_bytes:
+        sample = _MULAW_DECODE_TABLE[byte]
+        sq_sum += sample * sample
+        abs_sample = -sample if sample < 0 else sample
+        if abs_sample > peak:
+            peak = abs_sample
+    rms = math.sqrt(sq_sum / len(raw_bytes))
+    return {
+        "byte_length": len(raw_bytes),
+        "rms": round(rms, 2),
+        "peak": peak,
+        "is_speech": rms >= speech_rms_threshold,
+    }
+
+
+def synthesize_mulaw_tone(
+    freq_hz: float,
+    duration_ms: int = 120,
+    sample_rate: int = 8000,
+    amplitude: int = 9000,
+) -> bytes:
+    """Synthesize a smooth sine tone encoded as 8kHz mu-law bytes."""
+    n_samples = max(1, int(sample_rate * duration_ms / 1000))
+    fade_samples = min(n_samples // 2, int(sample_rate * 0.01))
+    out = bytearray(n_samples)
+    for idx in range(n_samples):
+        env = 1.0
+        if fade_samples > 0:
+            if idx < fade_samples:
+                env = idx / fade_samples
+            elif idx >= n_samples - fade_samples:
+                env = (n_samples - 1 - idx) / fade_samples
+        sample = int(
+            amplitude * env * math.sin(2.0 * math.pi * freq_hz * idx / sample_rate)
+        )
+        out[idx] = pcm16_to_mulaw_byte(sample)
+    return bytes(out)
+
+
+def synthesize_mulaw_chime(
+    kind: str = "confirm", frame_bytes: int = 800
+) -> list[str]:
+    """Build base64-encoded 8kHz mu-law outbound frames for Twilio Media Streams."""
+    if kind == "ready":
+        raw = synthesize_mulaw_tone(660.0, duration_ms=100)
+    elif kind == "confirm":
+        raw = synthesize_mulaw_tone(523.25, duration_ms=100) + synthesize_mulaw_tone(
+            783.99, duration_ms=120
+        )
+    elif kind == "escalate":
+        raw = synthesize_mulaw_tone(440.0, duration_ms=100) + synthesize_mulaw_tone(
+            329.63, duration_ms=120
+        )
+    elif kind == "replay":
+        raw = (
+            synthesize_mulaw_tone(587.33, duration_ms=80)
+            + (b"\xff" * 320)
+            + synthesize_mulaw_tone(587.33, duration_ms=80)
+        )
+    else:
+        raw = synthesize_mulaw_tone(523.25, duration_ms=80)
+
+    step = max(160, frame_bytes)
+    return [
+        base64.b64encode(raw[pos : pos + step]).decode("ascii")
+        for pos in range(0, len(raw), step)
+    ]
 
 
 def validate_alert_payload(payload: Any) -> dict[str, Any]:
@@ -501,6 +722,368 @@ class TwilioCallAdapter:
         }
 
 
+class TwilioRestClient:
+    """Zero-dependency Twilio REST helper for readiness checks, provisioning & webhooks."""
+
+    def __init__(
+        self,
+        account_sid: str = "",
+        auth_token: str = "",
+        api_base_url: str = DEFAULT_TWILIO_API_BASE_URL,
+        timeout_seconds: float = 8.0,
+    ) -> None:
+        self.account_sid = (account_sid or "").strip()
+        self.auth_token = (auth_token or "").strip()
+        self.api_base_url = (api_base_url or DEFAULT_TWILIO_API_BASE_URL).rstrip("/")
+        self.timeout_seconds = timeout_seconds
+
+    def _request_json(
+        self,
+        method: str,
+        rel_path: str,
+        form_params: dict[str, str] | None = None,
+        query_params: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        if not self.account_sid or not self.auth_token:
+            return 401, {
+                "message": "Missing TWILIO_ACCOUNT_SID or TWILIO_AUTH_TOKEN.",
+            }
+
+        url = (
+            f"{self.api_base_url}/2010-04-01/Accounts/"
+            f"{urllib.parse.quote(self.account_sid)}{rel_path}"
+        )
+        if query_params:
+            url = f"{url}?{urllib.parse.urlencode(query_params)}"
+
+        creds = base64.b64encode(
+            f"{self.account_sid}:{self.auth_token}".encode("utf-8")
+        ).decode("ascii")
+        headers = {"Authorization": f"Basic {creds}"}
+        data: bytes | None = None
+        if form_params is not None:
+            data = urllib.parse.urlencode(form_params).encode("utf-8")
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return resp.status, json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as err:
+            try:
+                raw = err.read().decode("utf-8", errors="replace")
+            finally:
+                err.close()
+            try:
+                parsed = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError:
+                parsed = {"message": raw[:300]}
+            return err.code, parsed
+        except urllib.error.URLError as err:
+            return 503, {"message": f"Network error: {err.reason}"}
+
+    def check_readiness(
+        self,
+        configured_from_number: str = "",
+        has_test_to_number: bool = False,
+    ) -> dict[str, Any]:
+        """Run read-only Twilio REST GET checks and return redacted readiness state."""
+        acc_status, acc_data = self._request_json("GET", ".json")
+        bal_status, bal_data = self._request_json("GET", "/Balance.json")
+        inc_status, inc_data = self._request_json(
+            "GET", "/IncomingPhoneNumbers.json", query_params={"PageSize": "20"}
+        )
+        cid_status, cid_data = self._request_json(
+            "GET", "/OutgoingCallerIds.json", query_params={"PageSize": "20"}
+        )
+        avail_status, avail_data = self._request_json(
+            "GET",
+            "/AvailablePhoneNumbers/US/Local.json",
+            query_params={"VoiceEnabled": "true", "SmsEnabled": "true", "PageSize": "1"},
+        )
+
+        clean_from = (configured_from_number or "").strip()
+        if clean_from == DEFAULT_TWILIO_FROM_NUMBER:
+            clean_from = ""
+
+        incoming_nums = (
+            inc_data.get("incoming_phone_numbers", [])
+            if isinstance(inc_data, dict)
+            else []
+        )
+        caller_ids = (
+            cid_data.get("outgoing_caller_ids", [])
+            if isinstance(cid_data, dict)
+            else []
+        )
+        avail_nums = (
+            avail_data.get("available_phone_numbers", [])
+            if isinstance(avail_data, dict)
+            else []
+        )
+
+        configured_owned = False
+        configured_voice_url = ""
+        configured_voice_method = ""
+        for item in incoming_nums:
+            if item.get("phone_number") == clean_from and clean_from:
+                configured_owned = True
+                configured_voice_url = str(item.get("voice_url") or "")
+                configured_voice_method = str(item.get("voice_method") or "")
+                break
+
+        sample = avail_nums[0] if avail_nums else {}
+        account_type = str(acc_data.get("type") or "unknown")
+        account_status = str(acc_data.get("status") or "unknown")
+        verified_count = len(caller_ids)
+
+        hints: list[str] = []
+        if acc_status != 200:
+            hints.append(
+                f"Account check failed (HTTP {acc_status}): {acc_data.get('message', 'check credentials')}."
+            )
+        if account_type.lower() == "trial" and (
+            verified_count == 0 or not clean_from
+        ):
+            hints.append(
+                "Trial Error 21404 gate: Twilio Trial accounts cannot provision or dial unverified "
+                "numbers until at least 1 Verified Caller ID OTP is completed at "
+                "https://console.twilio.com/us1/develop/phone-numbers/manage/verified "
+                "OR the account is upgraded using the $25 Hackathon Promo Code."
+            )
+            hints.append(
+                "Next steps after verification/upgrade: run `python3 server.py --provision-number`, "
+                "`cloudflared tunnel --url http://127.0.0.1:8088`, and "
+                "`python3 server.py --configure-webhook https://<tunnel>.trycloudflare.com`."
+            )
+        if account_type.lower() == "trial":
+            hints.append(
+                "Trial Voice Mode: TWILIO_VOICE_MODE=stream (/voice/stream Media Streams WebSocket) "
+                "works on Free Trial accounts before promo upgrade; ConversationRelay (/voice/relay) "
+                "requires an upgraded account."
+            )
+        if clean_from and configured_owned and not configured_voice_url:
+            hints.append(
+                "Configured TWILIO_FROM_NUMBER has no VoiceUrl yet; run "
+                "`python3 server.py --configure-webhook https://<tunnel-host>`."
+            )
+        if not has_test_to_number:
+            hints.append(
+                "Set ONCALL_TEST_TO_NUMBER or pass a verified E.164 to_number in the Judge Console."
+            )
+
+        return {
+            "ok": acc_status == 200,
+            "http_status": acc_status,
+            "account_sid_masked": redact_sid(self.account_sid),
+            "auth_token_configured": bool(self.auth_token),
+            "account_status": account_status,
+            "account_type": account_type,
+            "balance_http_status": bal_status,
+            "balance": str(bal_data.get("balance", "unknown"))
+            if bal_status == 200
+            else "unavailable",
+            "currency": str(bal_data.get("currency", "USD"))
+            if bal_status == 200
+            else "",
+            "incoming_http_status": inc_status,
+            "incoming_numbers_count": len(incoming_nums),
+            "configured_from_number_display": format_public_dial_in(clean_from),
+            "configured_from_number_set": bool(clean_from),
+            "configured_number_owned": configured_owned,
+            "configured_voice_url": configured_voice_url,
+            "configured_voice_method": configured_voice_method,
+            "caller_ids_http_status": cid_status,
+            "verified_caller_ids_count": verified_count,
+            "available_us_http_status": avail_status,
+            "sample_available_us_number": str(sample.get("phone_number") or ""),
+            "sample_capabilities": sample.get("capabilities") or {},
+            "has_test_to_number": has_test_to_number,
+            "hints": hints,
+        }
+
+    @staticmethod
+    def format_readiness_report(report: dict[str, Any]) -> str:
+        """Render a clean redacted diagnostic report suitable for stdout."""
+        lines = [
+            "=== Twilio Account Readiness Check (Read-Only) ===",
+            f"Account HTTP Status : {report['http_status']}",
+            f"Account SID         : {report['account_sid_masked']}",
+            f"Auth Token          : {'configured (redacted)' if report['auth_token_configured'] else 'missing'}",
+            f"Account Status/Type : {report['account_status']} / {report['account_type']}",
+            f"Balance             : {report['balance']} {report['currency']} (HTTP {report['balance_http_status']})".rstrip(),
+            f"Incoming Numbers    : {report['incoming_numbers_count']} (HTTP {report['incoming_http_status']})",
+            f"Configured From     : {report['configured_from_number_display']}",
+            f"Verified Caller IDs : {report['verified_caller_ids_count']} (HTTP {report['caller_ids_http_status']})",
+            f"Test Destination    : {'configured (redacted)' if report['has_test_to_number'] else '(unset)'}",
+            f"Sample US Number    : {report['sample_available_us_number'] or 'none'} "
+            f"(HTTP {report['available_us_http_status']}, caps={json.dumps(report['sample_capabilities'])})",
+        ]
+        if report.get("configured_voice_url"):
+            lines.append(
+                f"Configured Webhook  : {report['configured_voice_method'] or 'POST'} {report['configured_voice_url']}"
+            )
+        if report.get("hints"):
+            lines.append("Actionable Readiness Hints:")
+            for idx, hint in enumerate(report["hints"], 1):
+                lines.append(f"  {idx}. {hint}")
+        return "\n".join(lines)
+
+    def provision_number(
+        self,
+        configured_from_number: str = "",
+        secrets_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Reuse an owned incoming number or purchase 1 US voice+SMS number."""
+        clean_from = (configured_from_number or "").strip()
+        if clean_from and clean_from != DEFAULT_TWILIO_FROM_NUMBER:
+            return {
+                "ok": True,
+                "action": "already_configured",
+                "phone_number": clean_from,
+                "masked_phone": format_public_dial_in(clean_from),
+            }
+
+        inc_status, inc_data = self._request_json(
+            "GET", "/IncomingPhoneNumbers.json", query_params={"PageSize": "20"}
+        )
+        if inc_status == 200:
+            nums = inc_data.get("incoming_phone_numbers") or []
+            if nums:
+                existing = str(nums[0].get("phone_number") or "").strip()
+                if existing:
+                    if secrets_path is not None:
+                        upsert_env_file_key(
+                            secrets_path, "TWILIO_FROM_NUMBER", existing, mode=0o600
+                        )
+                    return {
+                        "ok": True,
+                        "action": "reused_existing",
+                        "phone_number": existing,
+                        "masked_phone": format_public_dial_in(existing),
+                        "phone_sid": redact_sid(str(nums[0].get("sid") or "")),
+                    }
+
+        avail_status, avail_data = self._request_json(
+            "GET",
+            "/AvailablePhoneNumbers/US/Local.json",
+            query_params={"VoiceEnabled": "true", "SmsEnabled": "true", "PageSize": "1"},
+        )
+        avail_nums = (
+            avail_data.get("available_phone_numbers") or []
+            if avail_status == 200
+            else []
+        )
+        if not avail_nums:
+            return {
+                "ok": False,
+                "status_code": avail_status,
+                "message": avail_data.get(
+                    "message", "No available US local voice+SMS numbers returned."
+                ),
+            }
+
+        candidate = str(avail_nums[0].get("phone_number") or "").strip()
+        post_status, post_data = self._request_json(
+            "POST",
+            "/IncomingPhoneNumbers.json",
+            form_params={"PhoneNumber": candidate},
+        )
+        if post_status >= 400:
+            twilio_code = post_data.get("code")
+            msg = str(post_data.get("message") or "Twilio number provisioning failed.")
+            hint = ""
+            if twilio_code == 21404 or "21404" in msg:
+                hint = (
+                    "Twilio Error 21404: verify 1 Caller ID via OTP at "
+                    "https://console.twilio.com/us1/develop/phone-numbers/manage/verified "
+                    "or upgrade with the $25 Hackathon Promo Code, then re-run --provision-number."
+                )
+            return {
+                "ok": False,
+                "status_code": post_status,
+                "twilio_code": twilio_code,
+                "message": msg,
+                "hint": hint,
+            }
+
+        provisioned = str(post_data.get("phone_number") or candidate).strip()
+        if secrets_path is not None and provisioned:
+            upsert_env_file_key(
+                secrets_path, "TWILIO_FROM_NUMBER", provisioned, mode=0o600
+            )
+        return {
+            "ok": True,
+            "action": "provisioned_new",
+            "phone_number": provisioned,
+            "masked_phone": format_public_dial_in(provisioned),
+            "phone_sid": redact_sid(str(post_data.get("sid") or "")),
+        }
+
+    def configure_webhook(
+        self, from_number: str, https_base_url: str
+    ) -> dict[str, Any]:
+        """Point VoiceUrl on the owned TWILIO_FROM_NUMBER to <https_base_url>/voice/incoming."""
+        clean_from = (from_number or "").strip()
+        if not clean_from or clean_from == DEFAULT_TWILIO_FROM_NUMBER:
+            return {
+                "ok": False,
+                "status_code": 400,
+                "message": "TWILIO_FROM_NUMBER is empty. Run --provision-number first.",
+            }
+        clean_base = (https_base_url or "").strip().rstrip("/")
+        if not clean_base.startswith("https://"):
+            return {
+                "ok": False,
+                "status_code": 400,
+                "message": "Webhook base URL must start with https:// (e.g. https://demo.trycloudflare.com).",
+            }
+
+        voice_url = f"{clean_base}/voice/incoming"
+        inc_status, inc_data = self._request_json(
+            "GET",
+            "/IncomingPhoneNumbers.json",
+            query_params={"PhoneNumber": clean_from},
+        )
+        if inc_status >= 400:
+            return {
+                "ok": False,
+                "status_code": inc_status,
+                "message": str(inc_data.get("message") or "Failed to query IncomingPhoneNumbers."),
+            }
+
+        nums = inc_data.get("incoming_phone_numbers") or []
+        if not nums:
+            return {
+                "ok": False,
+                "status_code": 404,
+                "message": "Configured TWILIO_FROM_NUMBER was not found on this Twilio account.",
+            }
+
+        phone_sid = str(nums[0].get("sid") or "").strip()
+        up_status, up_data = self._request_json(
+            "POST",
+            f"/IncomingPhoneNumbers/{urllib.parse.quote(phone_sid)}.json",
+            form_params={"VoiceUrl": voice_url, "VoiceMethod": "POST"},
+        )
+        if up_status >= 400:
+            return {
+                "ok": False,
+                "status_code": up_status,
+                "twilio_code": up_data.get("code"),
+                "message": str(up_data.get("message") or "Failed to update VoiceUrl."),
+            }
+
+        return {
+            "ok": True,
+            "phone_sid": redact_sid(phone_sid),
+            "masked_phone": format_public_dial_in(clean_from),
+            "voice_url": str(up_data.get("voice_url") or voice_url),
+            "voice_method": str(up_data.get("voice_method") or "POST"),
+        }
+
+
 class SafeRunbookExecutor:
     """Whitelisted local safe runbook execution hooks (no arbitrary shell)."""
 
@@ -672,6 +1255,68 @@ class IncidentStore:
                 conn.close()
 
         return self.get_incident(incident_id, include_secrets=False), op_token
+
+    def prepare_inbound_incident(
+        self,
+        call_sid: str,
+        default_alert: dict[str, Any],
+        briefing: BriefingGenerator,
+        token_ttl_seconds: int = DEFAULT_TOKEN_TTL_SECONDS,
+    ) -> tuple[dict[str, Any], str, bool]:
+        """Return an open incident with a rotated token, or create one for inbound dial-in."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    """
+                    SELECT * FROM incidents
+                    WHERE status NOT IN ('remediated', 'escalated')
+                      AND op_token_used_at IS NULL
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if row is not None:
+                    inc_id = str(row["id"])
+                    nonce = secrets.token_hex(12)
+                    expires_at = int(time.time()) + token_ttl_seconds
+                    op_token = issue_op_token(
+                        self.token_secret, inc_id, nonce, expires_at
+                    )
+                    now_iso = utc_now_iso()
+                    conn.execute(
+                        """
+                        UPDATE incidents
+                        SET op_token_nonce = ?,
+                            op_token_expires_at = ?,
+                            updated_at = ?,
+                            call_sid = CASE WHEN ? != '' THEN ? ELSE call_sid END
+                        WHERE id = ?
+                        """,
+                        (nonce, expires_at, now_iso, call_sid, call_sid, inc_id),
+                    )
+                    conn.execute("COMMIT")
+                    return self.get_incident(inc_id, include_secrets=False), op_token, False
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        diagnosis = briefing.generate(default_alert)
+        incident, op_token = self.create_incident(
+            default_alert, diagnosis, token_ttl_seconds=token_ttl_seconds
+        )
+        updated = self.record_call_dispatch(
+            incident["id"],
+            {
+                "call_sid": call_sid or f"CA{secrets.token_hex(16)}",
+                "mode": "inbound_dial_in",
+            },
+        )
+        return updated, op_token, True
 
     def record_call_dispatch(
         self, incident_id: str, call_result: dict[str, Any]
