@@ -1352,6 +1352,23 @@ class VoiceOncallAgentTests(unittest.TestCase):
             )
         self.assertEqual(bad_ws.exception.status_code, 403)
 
+        # Verify case-insensitive WebSocket upgrade headers (e.g. cloudflared Go canonical Sec-Websocket-Key)
+        import socket as _socket
+
+        with _socket.create_connection(("127.0.0.1", self.port), timeout=5.0) as raw_s:
+            raw_s.sendall(
+                (
+                    f"GET /voice/stream?client=browser&incident_id={b_inc_id}&op_token={urllib.parse.quote(b_token)} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.port}\r\n"
+                    "Upgrade: WebSocket\r\n"
+                    "Connection: keep-alive, Upgrade\r\n"
+                    "Sec-Websocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    "Sec-Websocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+            )
+            upgrade_head = raw_s.recv(1024).decode("ascii", errors="replace")
+            self.assertIn("101 Switching Protocols", upgrade_head)
+
         tone_b64 = base64.b64encode(
             synthesize_mulaw_tone(440.0, duration_ms=40, amplitude=9500)
         ).decode("ascii")

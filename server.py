@@ -2471,10 +2471,9 @@ def create_http_server(
 
         def _handle_websocket_upgrade(self, endpoint_path: str) -> None:
             headers = {k: v for k, v in self.headers.items()}
-            upgrade = (headers.get("Upgrade") or headers.get("upgrade") or "").lower()
-            sec_key = headers.get("Sec-WebSocket-Key") or headers.get(
-                "sec-websocket-key"
-            )
+            hdrs = {k.lower(): v.strip() for k, v in headers.items()}
+            upgrade = hdrs.get("upgrade", "").lower()
+            sec_key = hdrs.get("sec-websocket-key", "")
             if upgrade != "websocket" or not sec_key:
                 body = json.dumps({"error": "websocket_upgrade_required"}).encode(
                     "utf-8"
