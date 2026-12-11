@@ -12,12 +12,12 @@ Per official `twilio.devpost.com` rules, Stage-1 Baseline Viability requires:
 1. Incorporating at least one designated Twilio Voice AI product: **`Media Streams`** (implemented natively on `/voice/stream`, Free Trial ready), **`ConversationRelay`** (implemented natively on `/voice/relay`), **`Agent Connect`**, or **`Elastic SIP Trunking`**.
 2. Providing a **public GitHub repository** (OSI open-source license, e.g., MIT), a **< 3 minute demo video**, and a **testable phone number / live sandbox endpoint** for judges.
 
-> **Status**: **Stage-1 architecture is natively complete (`Media Streams` + `ConversationRelay` + `<Gather>` + Judge Ops Console)** with zero third-party dependencies:
-> - `POST /voice/twiml` & `POST /voice/incoming` support `?mode=stream` returning `<Response><Say>...</Say><Connect><Stream url="wss://<host>/voice/stream">` (works on Free Trial accounts before `$25` promo upgrade), default `<Connect><ConversationRelay url="wss://<host>/voice/relay">`, and `?mode=gather` fallback.
+> **Status**: **Stage-1 architecture is natively complete (`Media Streams` + `ConversationRelay` + `<Gather>` + Judge Ops Console + Browser Dialer)** with zero third-party dependencies:
+> - `POST /voice/twiml` & `POST /voice/incoming` support `?mode=stream` returning `<Response><Say>...</Say><Connect><Stream url="wss://<host>/voice/stream">` (works on Free Trial & One Console Sandbox numbers via reverse-proxy `PUBLIC_BASE_URL` / `X-Forwarded-Proto` reconstruction), `<Connect><ConversationRelay url="wss://<host>/voice/relay">`, and `?mode=gather` fallback.
 > - `GET /voice/stream` implements RFC 6455 WebSocket + Twilio Media Streams JSON (`connected`, `start`, `media` 8kHz μ-law VAD RMS analysis, `dtmf`, `mark`, `stop`) and synthesizes pure-Python 8kHz μ-law confirmation chimes back over the stream.
 > - `GET /voice/relay` implements RFC 6455 WebSocket handshake (`X-Twilio-Signature` HMAC-SHA1 verified) and full ConversationRelay JSON turn-taking (`setup`, `interrupt`, `dtmf`, `prompt`, `text`, `end`).
-> - `GET /` serves the Judge & Live Demo Ops Console (`GET /api/incidents`, passcode + 30s cooldown-protected `POST /api/trigger-call`).
-> - Remaining before clicking *Submit*: complete 1 Twilio Verified Caller ID OTP (or apply `$25` Hackathon Promo Code) to clear Trial Error `21404`, run `--provision-number` + `cloudflared tunnel --url http://127.0.0.1:8088` + `--configure-webhook`, record the `< 3:00` demo video, and merge to `main`.
+> - `GET /` serves the Judge & Live Demo Ops Console (`GET /api/incidents`, passcode + 30s cooldown-protected `POST /api/trigger-call` with friendly `20003`/`21215` Trial guidance, plus an embedded zero-dependency **Browser Media Streams Dialer** with Web Audio API 8kHz μ-law playback for instant judge testing and `<3:00` demo video recording).
+> - Live One Console Trial Sandbox (`+1 (737) ***-8034`) is wired over `cloudflared` HTTPS/WSS to `POST /voice/incoming` (`main` branch live); remaining before clicking *Submit* on Devpost: record and attach the `< 3:00` demo video (and optionally apply the `$25` Hackathon Promo Code to unlock outbound international calling beyond US/verified numbers).
 
 ---
 
