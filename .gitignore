@@ -13,6 +13,8 @@ __pycache__/
 # Local environment secrets
 .env
 .env.local
+.secrets/
+twilio_env.txt
 
 # OS metadata
 .DS_Store
