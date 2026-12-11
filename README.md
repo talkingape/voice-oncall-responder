@@ -34,13 +34,13 @@ python3 server.py --demo
 
 | Method & Path | Purpose | Auth / Guards |
 |---|---|---|
-| `GET /` | Single-page Judge & Live Demo Ops Incident Console | Read-only UI (`POST /api/trigger-call` gated) |
+| `GET /` | Single-page Judge Ops Console + Browser `Media Streams` Dialer | Web Audio API μ-law playback (`POST /api/trigger-call` gated) |
 | `GET /api/incidents` | Masked incidents, active diagnosis, dial-in status & audit logs | Phone numbers masked (`+***-***-XXXX`) |
-| `POST /api/trigger-call` | Passcode-gated outbound Twilio call trigger for live judge testing | `DEMO_PASSCODE` + 30s cooldown + config `400` guard |
+| `POST /api/trigger-call` | Passcode-gated outbound Twilio call trigger for live judge testing | `DEMO_PASSCODE` + 30s cooldown + config `400` + Trial `20003`/`21215` hint |
 | `POST /alert/trigger` | Ingest P0 alert JSON, synthesize diagnosis, dispatch call (or dry-run) | JSON schema validation |
-| `POST /voice/incoming` | Inbound Twilio dial-in webhook binding to active/new P0 incident | `X-Twilio-Signature` (HMAC-SHA1) |
+| `POST /voice/incoming` | Inbound Twilio dial-in webhook binding to active/new P0 incident | `X-Twilio-Signature` (HMAC-SHA1, reverse-proxy `PUBLIC_BASE_URL` aware) |
 | `POST /voice/twiml` | Serve `<ConversationRelay>`, `<Stream>` (`?mode=stream`), or `<Gather>` XML | `X-Twilio-Signature` (HMAC-SHA1) + `op_token` |
-| `GET /voice/stream` | RFC 6455 WebSocket for Twilio `Media Streams` (8kHz μ-law VAD, outbound chime, DTMF) | `X-Twilio-Signature` + atomic single-use `op_token` |
+| `GET /voice/stream` | RFC 6455 WebSocket for Twilio `Media Streams` & Browser Dialer (`8kHz` μ-law VAD, outbound chime, DTMF) | `X-Twilio-Signature` or single-use browser `op_token` |
 | `GET /voice/relay` | Standard RFC 6455 WebSocket for Twilio `ConversationRelay` (`setup`, `prompt`, `dtmf`, `interrupt`, `text`, `end`) | `X-Twilio-Signature` + atomic single-use `op_token` |
 | `POST /voice/action` | Legacy `<Gather>` callback for DTMF (`1`/`2`/`9`) or speech confirmation | `X-Twilio-Signature` + atomic single-use `op_token` |
 | `GET /health` | Read-only service health, voice mode, WebSocket URLs, and counters | Read-only |
@@ -71,7 +71,7 @@ curl -s -X POST http://127.0.0.1:8088/alert/trigger \
 |---|---|---|
 | `PORT` | `8088` | HTTP/WebSocket listen port |
 | `PUBLIC_BASE_URL` | `http://127.0.0.1:8088` | Public HTTPS origin for Twilio callbacks, `wss://` relay URL & HMAC verification |
-| `TWILIO_VOICE_MODE` | `relay` | Default TwiML mode: `stream` (`<Stream>`, Trial-ready), `relay` (`<ConversationRelay>`), or `gather` (`<Gather>`) |
+| `TWILIO_VOICE_MODE` | `stream` (CLI default) | Default TwiML mode: `stream` (`<Stream>`, Trial-ready), `relay` (`<ConversationRelay>`), or `gather` (`<Gather>`) |
 | `DEMO_PASSCODE` | `""` | Required passcode for `POST /api/trigger-call` in the Judge Ops Console |
 | `ONCALL_TEST_TO_NUMBER` | `""` | Optional default E.164 destination number for Judge Console calls |
 | `TWILIO_DRY_RUN` | `1` | `1` simulates calls locally; set `0` with credentials for real Twilio REST API |
@@ -82,33 +82,28 @@ curl -s -X POST http://127.0.0.1:8088/alert/trigger \
 | `OPENROUTER_API_KEY` | `""` | Optional; enables LLM voice script generation with deterministic template fallback |
 | `OPENROUTER_MODEL` | `nvidia/nemotron-3.5-super-vl:free` | OpenRouter model ID |
 
-## Connecting a Live Twilio Number & Tunnel (`cloudflared` / `ngrok`)
+## Connecting a Twilio One Console Trial Sandbox & Tunnel (`cloudflared`)
 
-`cloudflared` (`2026.7.1`) is installed locally at `/opt/homebrew/bin/cloudflared` (`ngrok` is an optional alternative). The server also auto-loads `../.secrets/twilio_env.txt` and `.env` when environment variables are unset:
+`cloudflared` (`2026.7.1`) is installed locally at `/opt/homebrew/bin/cloudflared` (`ngrok` is an optional alternative). The server auto-loads `../.secrets/twilio_env.txt` and `.env` whenever `TWILIO_*` or `PUBLIC_BASE_URL` environment variables are unset or blank:
 
-1. **Verify Twilio REST readiness (read-only)**:
+1. **Expose local port `8088` over HTTPS/WSS**:
+   ```bash
+   cloudflared tunnel --protocol http2 --url http://127.0.0.1:8088
+   ```
+2. **Verify Twilio readiness (read-only)**:
    ```bash
    python3 server.py --check-twilio
    ```
-   - On a fresh Twilio Trial account, provisioning or calling external numbers raises **Twilio Error `21404`** until you complete 1 Verified Caller ID OTP at `https://console.twilio.com/us1/develop/phone-numbers/manage/verified` or upgrade the account with the `$25` Hackathon Promo Code.
-2. **Provision 1 US voice+SMS number** (reuses existing number if already owned and writes `TWILIO_FROM_NUMBER` to `0600` secrets):
-   ```bash
-   python3 server.py --provision-number
-   ```
-3. **Expose local port `8088` over HTTPS/WSS** (`cloudflared` or `ngrok http 8088`):
-   ```bash
-   cloudflared tunnel --url http://127.0.0.1:8088
-   ```
-4. **Configure inbound dial-in webhook** (`VoiceUrl=<https_base_url>/voice/incoming`):
+   - Supports **Twilio One Console Trial Sandbox** numbers (`+1 (737) ***-8034`), where inbound calls are bound via One Console (`Try out Voice -> Receive a call -> Custom` -> `POST https://<tunnel>/voice/incoming`).
+   - Note on **Trial International Voice Restrictions (`20003` / `21215`)**: un-upgraded Trial accounts block US numbers from outbound calls to Mainland China and restricted international destinations until upgraded (e.g., via the `$25` Hackathon Promo Code). Inbound calls from a verified phone to the US Sandbox number, verified US outbound calls, and the **Browser Media Streams Dialer** on `GET /` work immediately at zero call cost.
+3. **Sync webhook metadata or provision upgraded numbers**:
    ```bash
    python3 server.py --configure-webhook https://your-tunnel.trycloudflare.com
    ```
-5. **Start the server + Judge Console (`GET /`)**:
+   - Automatically updates owned REST numbers via Twilio API, or prints the One Console `CreateVoiceWebhook` binding instruction when running in Trial Sandbox mode.
+4. **Start the server + Judge Console + Browser Dialer (`GET /`)**:
    ```bash
-   TWILIO_VOICE_MODE=stream \
-   PUBLIC_BASE_URL=https://your-tunnel.trycloudflare.com \
-   TWILIO_DRY_RUN=0 \
-   DEMO_PASSCODE="your-judge-passcode" \
-   python3 server.py --port 8088
+   DEMO_PASSCODE="your-judge-passcode" python3 server.py --port 8088
    ```
-   - Use `TWILIO_VOICE_MODE=stream` on **Free Trial** accounts (`Media Streams` `/voice/stream` works immediately before upgrade). Switch to `TWILIO_VOICE_MODE=relay` after upgrading the Twilio account for `ConversationRelay`.
+   - Reverse-proxy reconstruction uses `PUBLIC_BASE_URL` (and `X-Forwarded-Proto` / `Host`) so `X-Twilio-Signature` verifies against the external `https://` origin and `<Connect><Stream>` emits `wss://<public_host>/voice/stream`.
+   - Open `https://your-tunnel.trycloudflare.com/` and click **Start Browser Stream Call** to test live WebSocket audio, 8kHz G.711 μ-law VAD, DTMF `1`/`2`/`9`, and real-time SQLite remediation directly in the browser.

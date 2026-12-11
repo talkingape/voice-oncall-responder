@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import http.client
 import json
 from pathlib import Path
 import subprocess
@@ -26,6 +27,7 @@ from agent_core import (  # noqa: E402
     TwilioCallAdapter,
     TwilioRestClient,
     analyze_mulaw_frame,
+    auto_load_env,
     compute_twilio_signature,
     issue_op_token,
     parse_env_file,
@@ -1220,6 +1222,305 @@ class VoiceOncallAgentTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_12_reverse_proxy_one_console_and_browser_dialer(self) -> None:
+        import base64
+
+        # 1. auto_load_env loads missing or blank PUBLIC_BASE_URL & TWILIO_FROM_NUMBER
+        env_dir = Path(self.tmp_dir.name) / "env_load"
+        env_dir.mkdir(parents=True, exist_ok=True)
+        sec_file = env_dir / "twilio_env.txt"
+        sec_file.write_text(
+            "TWILIO_FROM_NUMBER=+17372508034\n"
+            "PUBLIC_BASE_URL=https://proxy-cfg.trycloudflare.com\n",
+            encoding="utf-8",
+        )
+        fake_env = {"PUBLIC_BASE_URL": "   ", "EXISTING": "keep"}
+        loaded = auto_load_env(
+            secrets_path=sec_file, local_env_path=env_dir / "missing.env", environ=fake_env
+        )
+        self.assertEqual(fake_env["TWILIO_FROM_NUMBER"], "+17372508034")
+        self.assertEqual(
+            fake_env["PUBLIC_BASE_URL"], "https://proxy-cfg.trycloudflare.com"
+        )
+        self.assertEqual(fake_env["EXISTING"], "keep")
+        self.assertIn("TWILIO_FROM_NUMBER", loaded)
+        self.assertIn("PUBLIC_BASE_URL", loaded)
+
+        # 2. Reverse-proxy Host + X-Forwarded-Proto: https -> X-Twilio-Signature + wss://
+        proxy_url = "https://proxy-test.trycloudflare.com/voice/incoming?mode=stream"
+        proxy_params = {"CallSid": "CA_PROXY_01", "CallStatus": "ringing"}
+        proxy_sig = compute_twilio_signature(self.auth_token, proxy_url, proxy_params)
+        encoded_body = urllib.parse.urlencode(proxy_params).encode("utf-8")
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5.0)
+        try:
+            conn.putrequest(
+                "POST",
+                "/voice/incoming?mode=stream",
+                skip_host=True,
+                skip_accept_encoding=True,
+            )
+            conn.putheader("Host", "proxy-test.trycloudflare.com")
+            conn.putheader("X-Forwarded-Proto", "https")
+            conn.putheader("Content-Type", "application/x-www-form-urlencoded")
+            conn.putheader("Content-Length", str(len(encoded_body)))
+            conn.putheader("X-Twilio-Signature", proxy_sig)
+            conn.endheaders(encoded_body)
+            resp = conn.getresponse()
+            xml_body = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200, msg=xml_body)
+        finally:
+            conn.close()
+
+        stream_el = ET.fromstring(xml_body).find("./Connect/Stream")
+        self.assertIsNotNone(stream_el)
+        self.assertEqual(
+            stream_el.attrib["url"], "wss://proxy-test.trycloudflare.com/voice/stream"
+        )
+
+        # 3. PUBLIC_BASE_URL overrides local Host header (e.g. cloudflared forwarding Host: 127.0.0.1)
+        cfg_db = Path(self.tmp_dir.name) / "proxy_cfg.db"
+        cfg_app = VoiceOncallApp(
+            db_path=cfg_db,
+            public_base_url="https://proxy-cfg.trycloudflare.com",
+            twilio_account_sid="AC_MOCK_123",
+            twilio_auth_token=self.auth_token,
+            twilio_from_number="+17372508034",
+            twilio_dry_run=True,
+            default_voice_mode="stream",
+            runbook_executor=self.executor,
+        )
+        cfg_httpd = create_http_server(cfg_app, host="127.0.0.1", port=0)
+        cfg_thread = threading.Thread(target=cfg_httpd.serve_forever, daemon=True)
+        cfg_thread.start()
+        try:
+            cfg_url = "https://proxy-cfg.trycloudflare.com/voice/incoming"
+            cfg_params = {"CallSid": "CA_PROXY_02"}
+            cfg_sig = compute_twilio_signature(self.auth_token, cfg_url, cfg_params)
+            cfg_body = urllib.parse.urlencode(cfg_params).encode("utf-8")
+            conn2 = http.client.HTTPConnection(
+                "127.0.0.1", cfg_httpd.server_address[1], timeout=5.0
+            )
+            try:
+                conn2.request(
+                    "POST",
+                    "/voice/incoming",
+                    body=cfg_body,
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "X-Twilio-Signature": cfg_sig,
+                    },
+                )
+                r2 = conn2.getresponse()
+                r2_xml = r2.read().decode("utf-8")
+                self.assertEqual(r2.status, 200, msg=r2_xml)
+            finally:
+                conn2.close()
+            cfg_stream = ET.fromstring(r2_xml).find("./Connect/Stream")
+            self.assertEqual(
+                cfg_stream.attrib["url"],
+                "wss://proxy-cfg.trycloudflare.com/voice/stream",
+            )
+        finally:
+            cfg_httpd.shutdown()
+            cfg_httpd.server_close()
+
+        # 4. Browser Media Streams Dialer HTML & authenticated WebSocket flow
+        _, _, html = self._get_text("/")
+        self.assertIn("Browser Media Streams Dialer", html)
+        self.assertIn("btn-ws-start", html)
+
+        _, trig = self._post_json(
+            "/alert/trigger",
+            {
+                "service": "sub2api-browser-ws",
+                "severity": "P0",
+                "alert_type": "sub2api_upstream_5xx",
+                "metrics": {"http_5xx_rate": "43.0%"},
+            },
+        )
+        b_inc_id = trig["incident"]["id"]
+        b_token = trig["op_token"]
+        b_call_sid = trig["call"]["call_sid"]
+
+        with self.assertRaises(WebSocketHandshakeError) as bad_ws:
+            RelayWebSocketClient(
+                "127.0.0.1",
+                self.port,
+                path=f"/voice/stream?client=browser&incident_id={b_inc_id}&op_token=forged.1.deadbeef",
+            )
+        self.assertEqual(bad_ws.exception.status_code, 403)
+
+        tone_b64 = base64.b64encode(
+            synthesize_mulaw_tone(440.0, duration_ms=40, amplitude=9500)
+        ).decode("ascii")
+        with RelayWebSocketClient(
+            "127.0.0.1",
+            self.port,
+            path=f"/voice/stream?client=browser&incident_id={b_inc_id}&op_token={urllib.parse.quote(b_token)}",
+        ) as bws:
+            bws.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
+            bws.send_json(
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ_BROWSER_01",
+                        "callSid": b_call_sid,
+                        "customParameters": {
+                            "incident_id": b_inc_id,
+                            "op_token": b_token,
+                        },
+                    },
+                }
+            )
+            bws.recv_until_mark("stream_ready")
+            bws.send_json(
+                {
+                    "event": "media",
+                    "streamSid": "MZ_BROWSER_01",
+                    "media": {"payload": tone_b64},
+                }
+            )
+            bws.send_json(
+                {
+                    "event": "dtmf",
+                    "streamSid": "MZ_BROWSER_01",
+                    "dtmf": {"digit": "1"},
+                }
+            )
+            done_frames = bws.recv_until_mark(f"remediated:{b_inc_id}")
+            self.assertTrue(any(f.get("event") == "media" for f in done_frames))
+            bws.send_json(
+                {
+                    "event": "mark",
+                    "streamSid": "MZ_BROWSER_01",
+                    "mark": {"name": f"remediated:{b_inc_id}"},
+                }
+            )
+        self.assertIn(("shift_gateway_traffic", b_inc_id), self.executor.calls)
+
+        # 5. One Console Trial Sandbox readiness, graceful --configure-webhook, and 21215 hint
+        class MockOneConsoleAPI(BaseHTTPRequestHandler):
+            def _send(self, code: int, payload: dict) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.endswith("/Balance.json"):
+                    self._send(200, {"balance": "0.0", "currency": "USD"})
+                elif "/IncomingPhoneNumbers.json" in self.path:
+                    self._send(200, {"incoming_phone_numbers": []})
+                elif "/OutgoingCallerIds.json" in self.path:
+                    self._send(200, {"outgoing_caller_ids": []})
+                elif "/AvailablePhoneNumbers/US/Local.json" in self.path:
+                    self._send(
+                        200,
+                        {
+                            "available_phone_numbers": [
+                                {"phone_number": "+15550105555", "capabilities": {"voice": True}}
+                            ]
+                        },
+                    )
+                elif self.path.endswith(".json"):
+                    self._send(200, {"status": "active", "type": "Trial"})
+                else:
+                    self._send(404, {"message": "not_found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                self._send(
+                    400,
+                    {
+                        "code": 21215,
+                        "message": "Account not authorized to call international destination.",
+                    },
+                )
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        oc_srv = HTTPServer(("127.0.0.1", 0), MockOneConsoleAPI)
+        oc_thread = threading.Thread(target=oc_srv.serve_forever, daemon=True)
+        oc_thread.start()
+        oc_db = Path(self.tmp_dir.name) / "one_console.db"
+        oc_app = VoiceOncallApp(
+            db_path=oc_db,
+            public_base_url="https://proxy-cfg.trycloudflare.com",
+            twilio_account_sid="AC_MOCK_123",
+            twilio_auth_token="mock_tok",
+            twilio_from_number="+17372508034",
+            twilio_api_base_url=f"http://127.0.0.1:{oc_srv.server_address[1]}",
+            twilio_dry_run=False,
+            demo_passcode="judge-pass-2026",
+            default_voice_mode="stream",
+        )
+        oc_httpd = create_http_server(oc_app, host="127.0.0.1", port=0)
+        oc_httpd_thread = threading.Thread(target=oc_httpd.serve_forever, daemon=True)
+        oc_httpd_thread.start()
+        try:
+            rest_client = TwilioRestClient(
+                account_sid="AC_MOCK_123",
+                auth_token="mock_tok",
+                api_base_url=f"http://127.0.0.1:{oc_srv.server_address[1]}",
+            )
+            rep = rest_client.check_readiness(
+                configured_from_number="+17372508034",
+                has_test_to_number=True,
+                public_base_url="https://proxy-cfg.trycloudflare.com",
+            )
+            self.assertTrue(rep["one_console_sandbox_mode"])
+            self.assertTrue(rep["one_console_inbound_ready"])
+            report_text = rest_client.format_readiness_report(rep)
+            self.assertIn("One Console Trial Sandbox (Inbound Ready)", report_text)
+
+            wh = rest_client.configure_webhook(
+                from_number="+17372508034",
+                https_base_url="https://proxy-cfg.trycloudflare.com",
+            )
+            self.assertTrue(wh["ok"])
+            self.assertEqual(wh["mode"], "one_console_trial_sandbox")
+            self.assertEqual(
+                wh["voice_url"], "https://proxy-cfg.trycloudflare.com/voice/incoming"
+            )
+
+            call_req = urllib.request.Request(
+                f"http://127.0.0.1:{oc_httpd.server_address[1]}/api/trigger-call",
+                data=json.dumps(
+                    {
+                        "passcode": "judge-pass-2026",
+                        "to_number": "+15550109999",
+                    }
+                ).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(call_req, timeout=5.0):
+                    self.fail("Expected HTTP 502 for Twilio 21215 error")
+            except urllib.error.HTTPError as err:
+                try:
+                    self.assertEqual(err.code, 502)
+                    err_body = json.loads(err.read().decode("utf-8"))
+                    self.assertEqual(
+                        err_body["category"], "trial_international_voice_restricted"
+                    )
+                    self.assertEqual(err_body["twilio_code"], 21215)
+                    self.assertIn("$25 Hackathon Promo Code", err_body["hint"])
+                    self.assertIn("Browser Media Streams Dialer", err_body["hint"])
+                finally:
+                    err.close()
+        finally:
+            oc_httpd.shutdown()
+            oc_httpd.server_close()
+            oc_srv.shutdown()
+            oc_srv.server_close()
 
 
 if __name__ == "__main__":

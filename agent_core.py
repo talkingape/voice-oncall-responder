@@ -179,18 +179,20 @@ def auto_load_env(
     local_env_path: Path | None = None,
     environ: MutableMapping[str, str] | None = None,
 ) -> list[str]:
-    """Load secrets and .env variables only when not already present in environ."""
+    """Load secrets and .env variables when missing or blank in environ."""
     target_env = os.environ if environ is None else environ
     s_path = DEFAULT_SECRETS_FILE if secrets_path is None else Path(secrets_path)
     l_path = DEFAULT_LOCAL_ENV_FILE if local_env_path is None else Path(local_env_path)
-    preexisting = set(target_env.keys())
+    preexisting_nonempty = {
+        k for k, v in target_env.items() if str(v).strip() != ""
+    }
     loaded_keys: list[str] = []
 
     for candidate in (s_path, l_path):
         for key, value in parse_env_file(candidate).items():
-            if key in preexisting:
+            if key in preexisting_nonempty:
                 continue
-            if key not in target_env or (not target_env[key] and value):
+            if key not in target_env or (not str(target_env[key]).strip() and value):
                 target_env[key] = value
                 if key not in loaded_keys:
                     loaded_keys.append(key)
@@ -787,6 +789,7 @@ class TwilioRestClient:
         self,
         configured_from_number: str = "",
         has_test_to_number: bool = False,
+        public_base_url: str = "",
     ) -> dict[str, Any]:
         """Run read-only Twilio REST GET checks and return redacted readiness state."""
         acc_status, acc_data = self._request_json("GET", ".json")
@@ -806,6 +809,17 @@ class TwilioRestClient:
         clean_from = (configured_from_number or "").strip()
         if clean_from == DEFAULT_TWILIO_FROM_NUMBER:
             clean_from = ""
+        clean_public_base = (public_base_url or "").strip().rstrip("/")
+        public_https_ready = (
+            clean_public_base.startswith("https://")
+            and "127.0.0.1" not in clean_public_base
+            and "localhost" not in clean_public_base
+        )
+        inbound_webhook_target = (
+            f"{clean_public_base}/voice/incoming"
+            if public_https_ready
+            else "(set PUBLIC_BASE_URL to https:// tunnel)"
+        )
 
         incoming_nums = (
             inc_data.get("incoming_phone_numbers", [])
@@ -837,13 +851,32 @@ class TwilioRestClient:
         account_type = str(acc_data.get("type") or "unknown")
         account_status = str(acc_data.get("status") or "unknown")
         verified_count = len(caller_ids)
+        one_console_sandbox_mode = bool(
+            clean_from and account_type.lower() == "trial" and not configured_owned
+        )
+        one_console_inbound_ready = bool(clean_from and public_https_ready)
 
         hints: list[str] = []
         if acc_status != 200:
             hints.append(
                 f"Account check failed (HTTP {acc_status}): {acc_data.get('message', 'check credentials')}."
             )
-        if account_type.lower() == "trial" and (
+        if one_console_sandbox_mode:
+            if one_console_inbound_ready:
+                hints.append(
+                    f"Twilio One Console Trial Sandbox READY: TWILIO_FROM_NUMBER ({format_public_dial_in(clean_from)}) "
+                    f"and PUBLIC_BASE_URL ({clean_public_base}) are configured for inbound voice calls via "
+                    f"Try out Voice -> Receive a call -> Custom (POST {inbound_webhook_target}). "
+                    "One Console hosts Sandbox numbers independently, so REST IncomingPhoneNumbers and "
+                    "OutgoingCallerIds return 0."
+                )
+            else:
+                hints.append(
+                    f"One Console Trial Sandbox number {format_public_dial_in(clean_from)} detected; "
+                    "set PUBLIC_BASE_URL=https://<tunnel-host> and bind POST <https_base>/voice/incoming "
+                    "in Twilio One Console."
+                )
+        elif account_type.lower() == "trial" and (
             verified_count == 0 or not clean_from
         ):
             hints.append(
@@ -857,11 +890,19 @@ class TwilioRestClient:
                 "`cloudflared tunnel --url http://127.0.0.1:8088`, and "
                 "`python3 server.py --configure-webhook https://<tunnel>.trycloudflare.com`."
             )
+
         if account_type.lower() == "trial":
             hints.append(
                 "Trial Voice Mode: TWILIO_VOICE_MODE=stream (/voice/stream Media Streams WebSocket) "
                 "works on Free Trial accounts before promo upgrade; ConversationRelay (/voice/relay) "
                 "requires an upgraded account."
+            )
+            hints.append(
+                "Trial International Outbound Permissions (20003 / 21215): Un-upgraded Trial accounts "
+                "block US numbers from outbound calls to Mainland China / restricted international "
+                "destinations (unlocked after redeeming the $25 Hackathon Promo Code). Inbound calls "
+                "to the US Sandbox number, verified US outbound calls, and the Browser Media Streams "
+                "Dialer work immediately."
             )
         if clean_from and configured_owned and not configured_voice_url:
             hints.append(
@@ -894,6 +935,11 @@ class TwilioRestClient:
             "configured_number_owned": configured_owned,
             "configured_voice_url": configured_voice_url,
             "configured_voice_method": configured_voice_method,
+            "public_base_url": clean_public_base or "(unset)",
+            "public_https_ready": public_https_ready,
+            "inbound_webhook_target": inbound_webhook_target,
+            "one_console_sandbox_mode": one_console_sandbox_mode,
+            "one_console_inbound_ready": one_console_inbound_ready,
             "caller_ids_http_status": cid_status,
             "verified_caller_ids_count": verified_count,
             "available_us_http_status": avail_status,
@@ -906,15 +952,27 @@ class TwilioRestClient:
     @staticmethod
     def format_readiness_report(report: dict[str, Any]) -> str:
         """Render a clean redacted diagnostic report suitable for stdout."""
+        sandbox_label = (
+            "One Console Trial Sandbox (Inbound Ready)"
+            if report.get("one_console_inbound_ready")
+            else (
+                "One Console Trial Sandbox (Needs https PUBLIC_BASE_URL)"
+                if report.get("one_console_sandbox_mode")
+                else "Standard REST Account"
+            )
+        )
         lines = [
             "=== Twilio Account Readiness Check (Read-Only) ===",
             f"Account HTTP Status : {report['http_status']}",
             f"Account SID         : {report['account_sid_masked']}",
             f"Auth Token          : {'configured (redacted)' if report['auth_token_configured'] else 'missing'}",
             f"Account Status/Type : {report['account_status']} / {report['account_type']}",
+            f"Voice Mode Target   : {sandbox_label}",
             f"Balance             : {report['balance']} {report['currency']} (HTTP {report['balance_http_status']})".rstrip(),
             f"Incoming Numbers    : {report['incoming_numbers_count']} (HTTP {report['incoming_http_status']})",
             f"Configured From     : {report['configured_from_number_display']}",
+            f"Public Base URL     : {report.get('public_base_url', '(unset)')}",
+            f"Inbound Webhook     : POST {report.get('inbound_webhook_target', '(unset)')}",
             f"Verified Caller IDs : {report['verified_caller_ids_count']} (HTTP {report['caller_ids_http_status']})",
             f"Test Destination    : {'configured (redacted)' if report['has_test_to_number'] else '(unset)'}",
             f"Sample US Number    : {report['sample_available_us_number'] or 'none'} "
@@ -1056,9 +1114,16 @@ class TwilioRestClient:
         nums = inc_data.get("incoming_phone_numbers") or []
         if not nums:
             return {
-                "ok": False,
-                "status_code": 404,
-                "message": "Configured TWILIO_FROM_NUMBER was not found on this Twilio account.",
+                "ok": True,
+                "mode": "one_console_trial_sandbox",
+                "masked_phone": format_public_dial_in(clean_from),
+                "voice_url": voice_url,
+                "voice_method": "POST",
+                "message": (
+                    "Number is managed by Twilio One Console Trial Sandbox (not listed in REST "
+                    "IncomingPhoneNumbers.json). Bind CreateVoiceWebhook (Try out Voice -> Receive "
+                    f"a call -> Custom, POST) in One Console to {voice_url}."
+                ),
             }
 
         phone_sid = str(nums[0].get("sid") or "").strip()
@@ -1077,11 +1142,64 @@ class TwilioRestClient:
 
         return {
             "ok": True,
+            "mode": "rest_incoming_number",
             "phone_sid": redact_sid(phone_sid),
             "masked_phone": format_public_dial_in(clean_from),
             "voice_url": str(up_data.get("voice_url") or voice_url),
             "voice_method": str(up_data.get("voice_method") or "POST"),
         }
+
+
+def classify_twilio_call_error(
+    raw_error: str, dial_in_display: str = ""
+) -> dict[str, Any]:
+    """Classify Twilio REST call errors and return actionable Trial remediation hints."""
+    text = str(raw_error or "")
+    code: int | None = None
+    match = re.search(r'"code"\s*:\s*(\d+)', text)
+    if not match:
+        match = re.search(r"\b(20003|21215|21219|21404|21608)\b", text)
+    if match:
+        code = int(match.group(1))
+
+    dial_hint = dial_in_display or "the US Trial number"
+    lowered = text.lower()
+    if code in (20003, 21215) or (
+        "international" in lowered
+        or "geographic" in lowered
+        or "permission" in lowered
+    ):
+        code_val = code or 21215
+        return {
+            "twilio_code": code_val,
+            "category": "trial_international_voice_restricted",
+            "hint": (
+                f"Twilio Trial International Voice Restriction (Error {code_val}): "
+                "Un-upgraded Trial accounts block US numbers from placing outbound calls to "
+                "Mainland China and restricted international mobile destinations. Upgrade the "
+                "Twilio account (e.g., redeem the $25 Hackathon Promo Code) to unlock "
+                "international outbound calling, OR test live right now by dialing the US "
+                f"Trial number ({dial_hint}) from a verified phone or using the Browser Media "
+                "Streams Dialer on this console."
+            ),
+        }
+    if code in (21219, 21608) or "unverified" in lowered:
+        return {
+            "twilio_code": code or 21219,
+            "category": "trial_unverified_destination",
+            "hint": (
+                "Twilio Trial destination restriction: verify the target phone number under "
+                "Verified Caller IDs or upgrade the account before placing outbound calls."
+            ),
+        }
+    return {
+        "twilio_code": code,
+        "category": "twilio_rest_error",
+        "hint": (
+            "Check Twilio REST credentials, Verified Caller IDs, and public HTTPS webhook "
+            "reachability."
+        ),
+    }
 
 
 class SafeRunbookExecutor:
