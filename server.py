@@ -1839,7 +1839,7 @@ class VoiceOncallApp:
 
 def render_judge_console_html() -> str:
     """Render the zero-dependency single-page SRE Ops Incident & Judge Console."""
-    return """<!DOCTYPE html>
+    return r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
